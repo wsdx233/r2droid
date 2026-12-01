@@ -1410,4 +1410,11 @@
     <string name="hex_decode_copy_text">Texto</string>
     <string name="hex_decode_copy_hex">Hex</string>
     <string name="hex_decode_preview_truncated">Prévia limitada a 512 B; copiar inclui o resultado completo.</string>
+    <string name="error_reconfigure">Reconfigurar</string>
+    <string name="error_copy_report">Copiar Log de Diagnóstico</string>
+    <string name="error_share_report">Compartilhar / Feedback</string>
+    <string name="error_report_copied">Log de diagnóstico copiado</string>
+    <string name="error_logs_section_title">Logs da Sessão e Diagnóstico (%1$d)</string>
+    <string name="error_open_logs_tab">Aba de Logs</string>
+    <string name="error_feedback_hint">Precisa de ajuda? Toque em \"Copiar Log de Diagnóstico\" ou \"Compartilhar / Feedback\" acima para enviar os detalhes do erro ao desenvolvedor.</string>
 </resources>

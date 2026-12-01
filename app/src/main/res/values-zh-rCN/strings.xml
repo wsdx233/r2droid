@@ -1413,4 +1413,11 @@
     <string name="hex_decode_copy_text">文本</string>
     <string name="hex_decode_copy_hex">Hex</string>
     <string name="hex_decode_preview_truncated">预览仅显示前 512 字节，复制将包含完整解码结果。</string>
+    <string name="error_reconfigure">返回配置</string>
+    <string name="error_copy_report">复制诊断日志</string>
+    <string name="error_share_report">分享 / 反馈</string>
+    <string name="error_report_copied">已复制诊断日志，可直接粘贴反馈</string>
+    <string name="error_logs_section_title">运行与诊断日志 (%1$d)</string>
+    <string name="error_open_logs_tab">完整日志页</string>
+    <string name="error_feedback_hint">遇到问题？可点击上方「复制诊断日志」或「分享 / 反馈」将完整环境与错误日志发送给开发者。</string>
 </resources>

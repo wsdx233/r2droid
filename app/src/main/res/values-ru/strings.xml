@@ -1417,4 +1417,11 @@
     <string name="hex_decode_copy_text">Текст</string>
     <string name="hex_decode_copy_hex">Hex</string>
     <string name="hex_decode_preview_truncated">Предпросмотр ограничен 512 Б; копирование содержит весь результат.</string>
+    <string name="error_reconfigure">Изменить параметры</string>
+    <string name="error_copy_report">Копировать отчёт</string>
+    <string name="error_share_report">Поделиться / Отзыв</string>
+    <string name="error_report_copied">Диагностический отчёт скопирован</string>
+    <string name="error_logs_section_title">Журнал сессии и диагностики (%1$d)</string>
+    <string name="error_open_logs_tab">Вкладка журнала</string>
+    <string name="error_feedback_hint">Нужна помощь? Нажмите «Копировать отчёт» или «Поделиться / Отзыв» выше, чтобы отправить подробности разработчику.</string>
 </resources>

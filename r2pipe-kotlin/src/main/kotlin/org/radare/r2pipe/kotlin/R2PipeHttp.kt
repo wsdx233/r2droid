@@ -31,6 +31,13 @@ class R2PipeHttp private constructor(
         .encodedPath(baseUrl.encodedPath.trimEnd('/') + "/cmd/")
         .build()
     private val requestLock = Any()
+    private val startupDiagnosticLock = Any()
+    private var startupStderr: StringBuilder? = StringBuilder()
+    private var startupStdout: StringBuilder? = StringBuilder()
+    @Volatile
+    private var stdoutThread: Thread? = null
+    @Volatile
+    private var stderrThread: Thread? = null
     @Volatile
     private var closed = false
     private val activeRequests = mutableMapOf<Call, HttpResponseInputStream?>()
@@ -233,44 +240,98 @@ class R2PipeHttp private constructor(
             .readTimeout(500, TimeUnit.MILLISECONDS)
             .callTimeout(1, TimeUnit.SECONDS)
             .build()
-        repeat(maxRetries) { attempt ->
-            val ready = try {
-                probeClient.newCall(commandRequest("?V")).execute().use { response ->
-                    response.body.byteStream().bufferedReader(StandardCharsets.UTF_8).use { reader ->
-                        reader.readLine()?.startsWith("radare2 ") == true
+        try {
+            repeat(maxRetries) { attempt ->
+                val ready = try {
+                    probeClient.newCall(commandRequest("?V")).execute().use { response ->
+                        response.body.byteStream().bufferedReader(StandardCharsets.UTF_8).use { reader ->
+                            reader.readLine()?.startsWith("radare2 ") == true
+                        }
                     }
+                } catch (_: IOException) {
+                    false
                 }
-            } catch (_: IOException) {
-                false
+                val exitCode = try {
+                    currentProcess.exitValue()
+                } catch (_: IllegalThreadStateException) {
+                    null
+                }
+                if (exitCode != null) {
+                    running = false
+                    awaitStartupDrainOnFailure()
+                    throw IllegalStateException(
+                        buildStartupFailureMessage("R2 HTTP process exited before becoming ready (exit code $exitCode)")
+                    )
+                }
+                if (ready) {
+                    logger?.log(R2PipeLogLevel.INFO, "R2 HTTP server ready at $baseUrl")
+                    return
+                }
+                if (attempt + 1 < maxRetries) Thread.sleep(intervalMs)
             }
-            val exitCode = try {
-                currentProcess.exitValue()
-            } catch (_: IllegalThreadStateException) {
-                null
+            throw IllegalStateException(
+                buildStartupFailureMessage("R2 HTTP server did not become ready within ${maxRetries * intervalMs}ms")
+            )
+        } finally {
+            synchronized(startupDiagnosticLock) {
+                startupStderr = null
+                startupStdout = null
             }
-            if (exitCode != null) {
-                running = false
-                throw IllegalStateException("R2 HTTP process exited before becoming ready (exit code $exitCode)")
-            }
-            if (ready) {
-                logger?.log(R2PipeLogLevel.INFO, "R2 HTTP server ready at $baseUrl")
-                return
-            }
-            if (attempt + 1 < maxRetries) Thread.sleep(intervalMs)
         }
-        throw IllegalStateException("R2 HTTP server did not become ready within ${maxRetries * intervalMs}ms")
+    }
+
+    private fun awaitStartupDrainOnFailure() {
+        try {
+            stderrThread?.join(STARTUP_DRAIN_TIMEOUT_MS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return
+        } catch (_: Exception) {
+        }
+        try {
+            stdoutThread?.join(STARTUP_DRAIN_TIMEOUT_MS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun buildStartupFailureMessage(baseMessage: String): String {
+        val (capturedStderr, capturedStdout) = synchronized(startupDiagnosticLock) {
+            startupStderr?.toString()?.trim().orEmpty() to startupStdout?.toString()?.trim().orEmpty()
+        }
+        return buildString {
+            append(baseMessage)
+            if (capturedStderr.isNotEmpty()) {
+                append("\nstderr:\n").append(capturedStderr)
+            }
+            if (capturedStdout.isNotEmpty()) {
+                append("\nstdout:\n").append(capturedStdout)
+            }
+        }
     }
 
     private fun startDrainThread(
         name: String,
         stream: InputStream,
         level: R2PipeLogLevel,
-        prefix: String
-    ) {
-        thread(name = name, isDaemon = true) {
+        prefix: String,
+        isStderr: Boolean
+    ): Thread {
+        return thread(name = name, isDaemon = true) {
             try {
                 InputStreamReader(stream, StandardCharsets.UTF_8).buffered().useLines { lines ->
                     lines.forEach { line ->
+                        synchronized(startupDiagnosticLock) {
+                            val target = if (isStderr) startupStderr else startupStdout
+                            target?.let { buf ->
+                                if (buf.length < MAX_STARTUP_DIAGNOSTIC_CHARS) {
+                                    if (buf.isNotEmpty()) buf.append('\n')
+                                    val remaining = MAX_STARTUP_DIAGNOSTIC_CHARS - buf.length
+                                    buf.append(line.take(remaining))
+                                }
+                            }
+                        }
                         logger?.log(level, "$prefix$line")
                     }
                 }
@@ -285,6 +346,8 @@ class R2PipeHttp private constructor(
     companion object {
         private val COMMAND_TEXT = "text/plain; charset=utf-8".toMediaType()
         private const val HEX_DIGITS = "0123456789ABCDEF"
+        private const val STARTUP_DRAIN_TIMEOUT_MS = 500L
+        private const val MAX_STARTUP_DIAGNOSTIC_CHARS = 4096
 
         /** Accepts an HTTP(S) server URL with an optional path prefix, but no query or fragment. */
         @JvmStatic
@@ -336,17 +399,19 @@ class R2PipeHttp private constructor(
                 processKiller = processKiller
             )
             try {
-                client.startDrainThread(
+                client.stdoutThread = client.startDrainThread(
                     name = "r2pipe-http-stdout",
                     stream = process.inputStream,
                     level = R2PipeLogLevel.INFO,
-                    prefix = "[r2-http-stdout] "
+                    prefix = "[r2-http-stdout] ",
+                    isStderr = false
                 )
-                client.startDrainThread(
+                client.stderrThread = client.startDrainThread(
                     name = "r2pipe-http-stderr",
                     stream = process.errorStream,
                     level = R2PipeLogLevel.WARNING,
-                    prefix = ""
+                    prefix = "",
+                    isStderr = true
                 )
                 client.waitForHttpReady(maxRetries, intervalMs)
                 return client

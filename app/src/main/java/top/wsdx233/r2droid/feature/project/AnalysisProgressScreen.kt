@@ -1,34 +1,56 @@
 package top.wsdx233.r2droid.feature.project
 
+import android.content.Intent
+import android.widget.Toast
+import androidx.core.content.FileProvider
+import androidx.core.net.toUri
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -58,12 +80,16 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import android.widget.Toast
 import org.json.JSONObject
 import top.wsdx233.r2droid.R
 import top.wsdx233.r2droid.core.ui.components.AutoHideScrollbar
 import top.wsdx233.r2droid.util.LogEntry
+import top.wsdx233.r2droid.util.LogManager
 import top.wsdx233.r2droid.util.LogType
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @androidx.compose.material3.ExperimentalMaterial3Api
 @Composable
@@ -368,19 +394,296 @@ fun LogList(
                     }
                 }
             } else {
-                FilledTonalIconButton(
-                    onClick = onClearLogs,
+                Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(8.dp)
+                        .padding(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Delete,
-                        contentDescription = stringResource(R.string.logs_clear_desc),
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer
-                    )
+                    FilledTonalIconButton(
+                        onClick = {
+                            val report = LogManager.buildDiagnosticReport(context, logEntries = logs)
+                            clipboardManager.setText(AnnotatedString(report))
+                            Toast.makeText(context, R.string.error_report_copied, Toast.LENGTH_SHORT).show()
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = stringResource(R.string.error_copy_report),
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                    FilledTonalIconButton(
+                        onClick = onClearLogs
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = stringResource(R.string.logs_clear_desc),
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ProjectErrorStateView(
+    errorMessage: String,
+    logs: List<LogEntry>,
+    canReconfigure: Boolean,
+    onRetry: () -> Unit,
+    onReconfigure: () -> Unit,
+    onClearLogs: () -> Unit,
+    onOpenFullLogsTab: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val clipboardManager = LocalClipboardManager.current
+    val errorScrollState = rememberScrollState()
+    val cardScrollState = rememberScrollState()
+    val isCompactHeight = configuration.screenHeightDp < 520
+
+    fun buildReport(): String = LogManager.buildDiagnosticReport(
+        context = context,
+        errorMessage = errorMessage,
+        logEntries = logs
+    )
+
+    fun copyDiagnosticReport() {
+        clipboardManager.setText(AnnotatedString(buildReport()))
+        Toast.makeText(context, R.string.error_report_copied, Toast.LENGTH_SHORT).show()
+    }
+
+    fun shareDiagnosticReport() {
+        val report = buildReport()
+        val chooserTitle = context.getString(R.string.error_share_report)
+        val launched = runCatching {
+            val diagDir = File(context.cacheDir, "diagnostics").apply { mkdirs() }
+            diagDir.listFiles()
+                ?.sortedByDescending { it.lastModified() }
+                ?.drop(4)
+                ?.forEach { it.delete() }
+            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+            val reportFile = File(diagDir, "r2droid-diagnostic-$stamp.txt").apply {
+                writeText(report, Charsets.UTF_8)
+            }
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                reportFile
+            )
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "R2Droid Diagnostic Report")
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_TEXT, errorMessage.take(1000))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(sendIntent, chooserTitle))
+            true
+        }.getOrElse {
+            runCatching {
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "R2Droid Diagnostic Report")
+                    putExtra(Intent.EXTRA_TEXT, report.take(60_000))
+                }
+                context.startActivity(Intent.createChooser(sendIntent, chooserTitle))
+                true
+            }.getOrDefault(false)
+        }
+        if (!launched) {
+            copyDiagnosticReport()
+        }
+    }
+
+    fun openIssueWithReport() {
+        copyDiagnosticReport()
+        val browserIntent = Intent(Intent.ACTION_VIEW, "https://github.com/wsdx233/R2droid/issues".toUri())
+        runCatching {
+            context.startActivity(browserIntent)
+        }.onFailure {
+            Toast.makeText(context, it.message ?: "No browser available", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val errorCard: @Composable (Modifier) -> Unit = { cardModifier ->
+        Card(
+            modifier = cardModifier,
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+            ),
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (isCompactHeight) Modifier.verticalScroll(cardScrollState) else Modifier)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ErrorOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                    Text(
+                        text = stringResource(R.string.common_error),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = if (isCompactHeight) 110.dp else 160.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = errorMessage,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(errorScrollState)
+                                .padding(10.dp)
+                        )
+                    }
+                }
+
+                Text(
+                    text = stringResource(R.string.error_feedback_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(onClick = onRetry) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.common_retry))
+                    }
+
+                    if (canReconfigure) {
+                        OutlinedButton(onClick = onReconfigure) {
+                            Icon(
+                                imageVector = Icons.Default.Tune,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.error_reconfigure))
+                        }
+                    }
+
+                    FilledTonalButton(onClick = ::copyDiagnosticReport) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.error_copy_report))
+                    }
+
+                    OutlinedButton(onClick = ::shareDiagnosticReport) {
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.error_share_report))
+                    }
+
+                    OutlinedButton(onClick = ::openIssueWithReport) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.crash_report_issue))
+                    }
+                }
+            }
+        }
+    }
+
+    val logsPanel: @Composable (Modifier) -> Unit = { panelModifier ->
+        Column(
+            modifier = panelModifier,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = stringResource(R.string.error_logs_section_title, logs.size),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                TextButton(onClick = onOpenFullLogsTab) {
+                    Text(stringResource(R.string.error_open_logs_tab))
+                }
+            }
+
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                shape = RoundedCornerShape(12.dp),
+                tonalElevation = 2.dp
+            ) {
+                LogList(
+                    logs = logs,
+                    onClearLogs = onClearLogs,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+    }
+
+    if (isCompactHeight) {
+        Row(
+            modifier = modifier
+                .fillMaxSize()
+                .padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            errorCard(Modifier.weight(1f).fillMaxHeight())
+            logsPanel(Modifier.weight(1f).fillMaxHeight())
+        }
+    } else {
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            errorCard(Modifier.fillMaxWidth())
+            logsPanel(Modifier.weight(1f).fillMaxWidth())
         }
     }
 }

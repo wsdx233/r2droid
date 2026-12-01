@@ -375,6 +375,33 @@ class R2PipeHttpTest {
         }
     }
 
+    @Test
+    fun spawnFailureIncludesExitCodeAndStderr() {
+        val port = ServerSocket(0).use { it.localPort }
+        val executable = if (System.getProperty("os.name").startsWith("Windows")) "java.exe" else "java"
+        val java = File(System.getProperty("java.home"), "bin/$executable").absolutePath
+        val classpath = listOf(UnrelatedHttpPeer::class.java, Unit::class.java).joinToString(File.pathSeparator) {
+            File(it.protectionDomain.codeSource.location.toURI()).absolutePath
+        }
+        val logged = mutableListOf<String>()
+        val error = assertFailsWith<IllegalStateException> {
+            R2PipeHttp.spawn(
+                LaunchSpec(listOf(java, "-cp", classpath, UnrelatedHttpPeer::class.java.name, "fail-fast")),
+                port,
+                logger = R2PipeLogger { _, msg -> synchronized(logged) { logged += msg } },
+                maxRetries = 10,
+                intervalMs = 50
+            )
+        }
+        val msg = error.message.orEmpty()
+        assertContains(msg, "exit code 37")
+        assertContains(msg, "http server failed to bind")
+        assertContains(msg, "http startup stdout")
+        synchronized(logged) {
+            assertTrue(logged.any { it.contains("http server failed to bind") }, "Expected stderr logged: $logged")
+        }
+    }
+
     private fun startServer(contextPath: String = "/cmd/", handler: (com.sun.net.httpserver.HttpExchange) -> Unit): String {
         val httpServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         httpServer.createContext(contextPath) { exchange ->
@@ -390,6 +417,13 @@ class R2PipeHttpTest {
 internal object UnrelatedHttpPeer {
     @JvmStatic
     fun main(args: Array<String>) {
+        if (args.firstOrNull() == "fail-fast") {
+            System.out.println("http startup stdout")
+            System.out.flush()
+            System.err.println("ERROR: http server failed to bind")
+            System.err.flush()
+            kotlin.system.exitProcess(37)
+        }
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", args[0].toInt()), 0)
         server.createContext("/cmd/") { exchange ->
             Files.writeString(java.nio.file.Path.of(args[1]), "probe received")

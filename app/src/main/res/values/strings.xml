@@ -1410,4 +1410,11 @@
     <string name="hex_decode_copy_text">Text</string>
     <string name="hex_decode_copy_hex">Hex</string>
     <string name="hex_decode_preview_truncated">Preview truncated to 512 B; copy includes full decoded result.</string>
+    <string name="error_reconfigure">Reconfigure</string>
+    <string name="error_copy_report">Copy Diagnostic Log</string>
+    <string name="error_share_report">Share / Feedback</string>
+    <string name="error_report_copied">Diagnostic log copied to clipboard</string>
+    <string name="error_logs_section_title">Session &amp; Diagnostic Logs (%1$d)</string>
+    <string name="error_open_logs_tab">Full Logs Tab</string>
+    <string name="error_feedback_hint">Need help? Tap \"Copy Diagnostic Log\" or \"Share / Feedback\" above to send full error details to the developer.</string>
 </resources>

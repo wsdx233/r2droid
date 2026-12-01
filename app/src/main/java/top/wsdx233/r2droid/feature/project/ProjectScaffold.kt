@@ -1508,26 +1508,25 @@ fun ProjectScaffold(
                      CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                 }
                 is ProjectUiState.Error -> {
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .padding(16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            text = stringResource(R.string.common_error),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.error
+                    val logs by viewModel.logs.collectAsState()
+                    if (selectedPluginNavigation == null && selectedCategory == MainCategory.Project && selectedProjectTabIndex == 2) {
+                        LogList(logs, onClearLogs = { viewModel.onEvent(ProjectEvent.ClearLogs) })
+                    } else if (selectedPluginNavigation == null && selectedCategory == MainCategory.Project && selectedProjectTabIndex == 0) {
+                        ProjectSettingsScreen(viewModel, r2fridaViewModel, onReconnect)
+                    } else {
+                        ProjectErrorStateView(
+                            errorMessage = state.message,
+                            logs = logs,
+                            canReconfigure = viewModel.canReconfigureFailedSession(),
+                            onRetry = { viewModel.retryLoadAll() },
+                            onReconfigure = { viewModel.reconfigureFailedSession() },
+                            onClearLogs = { viewModel.onEvent(ProjectEvent.ClearLogs) },
+                            onOpenFullLogsTab = {
+                                selectBuiltinCategory(MainCategory.Project)
+                                selectedProjectTabIndex = 2
+                            },
+                            modifier = Modifier.fillMaxSize()
                         )
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = state.message,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                        Spacer(Modifier.height(16.dp))
-                        Button(onClick = { viewModel.retryLoadAll() }) {
-                            Text(stringResource(R.string.common_retry))
-                        }
                     }
                 }
                 is ProjectUiState.Success -> {

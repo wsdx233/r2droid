@@ -9,6 +9,10 @@ import org.radare.r2pipe.kotlin.R2Pipe
 import org.radare.r2pipe.kotlin.R2PipeHttp
 import org.radare.r2pipe.kotlin.R2PipeLogLevel
 import org.radare.r2pipe.kotlin.R2PipeLogger
+import top.wsdx233.r2droid.BuildConfig
+import top.wsdx233.r2droid.core.data.prefs.SettingsManager
+import java.io.File
+import java.io.IOException
 
 internal object AndroidR2PipeSupport {
     val processKiller: ProcessKiller = object : ProcessKiller {
@@ -59,13 +63,23 @@ internal object AndroidR2PipeSupport {
         rawArgs: String? = null,
         logger: R2PipeLogger
     ): R2Pipe {
-        return R2Pipe.open(
-            launchSpec = toCoreLaunchSpec(
-                R2Runtime.buildStdioLaunch(context.applicationContext, filePath, flags, rawArgs)
-            ),
-            logger = logger,
-            processKiller = processKiller
-        )
+        val appCtx = context.applicationContext
+        val runtimeSpec = try {
+            R2Runtime.buildStdioLaunch(appCtx, filePath, flags, rawArgs)
+        } catch (e: Exception) {
+            LogManager.log(LogType.ERROR, "Failed to prepare R2 stdio launch: ${e.message}")
+            throw e
+        }
+        logLaunchContext(appCtx, transport = "stdio", filePath = filePath, flags = flags, rawArgs = rawArgs, port = null, spec = runtimeSpec)
+        return try {
+            R2Pipe.open(
+                launchSpec = toCoreLaunchSpec(runtimeSpec),
+                logger = logger,
+                processKiller = processKiller
+            )
+        } catch (e: Exception) {
+            throw recordAndEnrichStartupFailure(appCtx, filePath, flags, rawArgs, e)
+        }
     }
 
     fun openHttp(
@@ -76,14 +90,154 @@ internal object AndroidR2PipeSupport {
         port: Int,
         logger: R2PipeLogger
     ): R2PipeHttp {
-        return R2PipeHttp.spawn(
-            launchSpec = toCoreLaunchSpec(
-                R2Runtime.buildHttpLaunch(context.applicationContext, filePath, flags, rawArgs, port)
-            ),
-            port = port,
-            logger = logger,
-            processKiller = processKiller
+        val appCtx = context.applicationContext
+        val runtimeSpec = try {
+            R2Runtime.buildHttpLaunch(appCtx, filePath, flags, rawArgs, port)
+        } catch (e: Exception) {
+            LogManager.log(LogType.ERROR, "Failed to prepare R2 HTTP launch (port=$port): ${e.message}")
+            throw e
+        }
+        logLaunchContext(appCtx, transport = "http", filePath = filePath, flags = flags, rawArgs = rawArgs, port = port, spec = runtimeSpec)
+        return try {
+            R2PipeHttp.spawn(
+                launchSpec = toCoreLaunchSpec(runtimeSpec),
+                port = port,
+                logger = logger,
+                processKiller = processKiller
+            )
+        } catch (e: Exception) {
+            throw recordAndEnrichStartupFailure(appCtx, filePath, flags, rawArgs, e)
+        }
+    }
+
+    private fun logLaunchContext(
+        context: Context,
+        transport: String,
+        filePath: String?,
+        flags: String,
+        rawArgs: String?,
+        port: Int?,
+        spec: R2Runtime.LaunchSpec
+    ) {
+        val useProot = SettingsManager.useProotMode
+        val modeDesc = if (useProot) {
+            "proot(mode=${SettingsManager.prootBuildMode}, alias=${SettingsManager.prootRootfsAlias}, ready=${ProotInstaller.isEnvironmentReady(context)})"
+        } else {
+            "direct(bundledR2=${AppVariant.bundledR2Available})"
+        }
+        val transportDesc = if (port != null) "$transport(port=$port)" else transport
+        val targetDesc = when {
+            filePath != null -> {
+                val f = File(filePath)
+                "file=$filePath (exists=${f.exists()}, isFile=${f.isFile}, canRead=${f.canRead()}, size=${if (f.exists()) f.length() else -1}B)"
+            }
+            !rawArgs.isNullOrBlank() -> "rawArgs=$rawArgs"
+            else -> "empty(-)"
+        }
+        val flagsDesc = if (flags.isNotBlank()) ", flags=$flags" else ""
+        LogManager.log(
+            LogType.INFO,
+            "[R2Launch] transport=$transportDesc, runtime=$modeDesc, $targetDesc$flagsDesc, cwd=${spec.workingDirectory.absolutePath}"
         )
+        LogManager.log(LogType.COMMAND, spec.command.joinToString(" "))
+    }
+
+    private fun recordAndEnrichStartupFailure(
+        context: Context,
+        filePath: String?,
+        flags: String,
+        rawArgs: String?,
+        error: Exception
+    ): Exception {
+        val hints = collectStartupDiagnosticHints(context, filePath, flags, rawArgs)
+        hints.forEach { hint ->
+            LogManager.log(LogType.WARNING, "[Diagnostic] $hint")
+        }
+        val baseMessage = error.message ?: error.javaClass.simpleName
+        val fullErrorLog = buildString {
+            append("[R2StartupError] ").append(error.javaClass.name).append(": ").append(baseMessage)
+            error.cause?.let { cause ->
+                append("\nCaused by: ").append(cause.javaClass.name).append(": ").append(cause.message)
+            }
+        }
+        LogManager.log(LogType.ERROR, fullErrorLog)
+
+        if (hints.isEmpty()) return error
+        val enrichedMessage = buildString {
+            append(baseMessage)
+            append("\n\n[Diagnostics]\n")
+            hints.forEachIndexed { index, hint ->
+                if (index > 0) append('\n')
+                append("• ").append(hint)
+            }
+        }
+        return IOException(enrichedMessage, error)
+    }
+
+    internal fun collectStartupDiagnosticHints(
+        context: Context,
+        filePath: String? = null,
+        flags: String = "",
+        rawArgs: String? = null
+    ): List<String> {
+        val hints = mutableListOf<String>()
+        if (filePath != null) {
+            val f = File(filePath)
+            when {
+                !f.exists() -> hints += "Target file does not exist: $filePath"
+                !f.isFile -> hints += "Target path is not a regular file: $filePath"
+                !f.canRead() -> hints += "Target file is not readable (permission denied): $filePath"
+                f.length() == 0L -> hints += "Target file is empty (0 bytes): $filePath"
+            }
+        }
+        if (SettingsManager.useProotMode) {
+            val buildMode = SettingsManager.prootBuildMode
+            if (buildMode == "custom") {
+                val customCmd = SettingsManager.prootCustomCommand
+                if (customCmd.isBlank()) {
+                    hints += "Custom Proot command is empty in Settings."
+                }
+            } else {
+                val prootBin = ProotInstaller.getProotBinary(context)
+                val rootfsDir = ProotInstaller.getRootfsDir(context)
+                if (!prootBin.exists() || !prootBin.canExecute()) {
+                    hints += "Proot binary is missing or not executable: ${prootBin.absolutePath}"
+                }
+                if (!ProotInstaller.isEnvironmentReady(context)) {
+                    hints += "Proot Ubuntu environment is not marked ready. Complete setup in Settings -> Proot."
+                }
+                val guestR2Candidates = listOf(
+                    File(rootfsDir, "usr/local/bin/r2"),
+                    File(rootfsDir, "usr/bin/r2"),
+                    File(rootfsDir, "bin/r2")
+                )
+                if (rootfsDir.isDirectory && guestR2Candidates.none { it.exists() }) {
+                    hints += "radare2 (r2) was not found inside the Proot rootfs (/usr/local/bin/r2 or /usr/bin/r2). If using Manual Proot setup, make sure radare2 is installed in the container."
+                }
+            }
+        } else {
+            val hostR2 = File(context.filesDir, "radare2/bin/r2")
+            val hostLibDir = File(context.filesDir, "radare2/lib")
+            if (!AppVariant.bundledR2Available) {
+                hints += "This APK is a prootOnly build without bundled host radare2, but Proot mode is disabled."
+            } else {
+                if (!hostR2.exists()) {
+                    hints += "Bundled radare2 binary is missing: ${hostR2.absolutePath}"
+                } else if (!hostR2.canExecute()) {
+                    hints += "Bundled radare2 binary is not executable: ${hostR2.absolutePath}"
+                }
+                if (!hostLibDir.isDirectory) {
+                    hints += "Bundled radare2 library directory is missing: ${hostLibDir.absolutePath}"
+                }
+            }
+        }
+        if (rawArgs?.contains("frida://") == true) {
+            hints += "r2frida session failed to attach/spawn. Check that frida-server is running, the target app/PID exists, and the r2frida plugin is installed."
+        }
+        if (flags.isNotBlank()) {
+            hints += "Custom startup flags were used: '$flags'. Verify that the flags are valid radare2 arguments."
+        }
+        return hints
     }
 
     fun logger(tag: String, suppressKnownR2FridaWarnings: Boolean = false): R2PipeLogger {

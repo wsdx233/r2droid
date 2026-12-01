@@ -43,6 +43,24 @@ class R2PipeTest {
     }
 
     @Test
+    fun eofBeforeReadyIncludesExitCodeStderrAndStdout() {
+        val logged = mutableListOf<String>()
+        val error = assertFailsWith<EOFException> {
+            R2Pipe.open(
+                peerLaunch("early-eof-with-diagnostics"),
+                logger = R2PipeLogger { _, msg -> synchronized(logged) { logged += msg } }
+            ).use { }
+        }
+        val msg = error.message.orEmpty()
+        assertTrue(msg.contains("exit code 42"), "Expected exit code in: $msg")
+        assertTrue(msg.contains("Cannot open target binary"), "Expected stderr in: $msg")
+        assertTrue(msg.contains("pre-ready banner"), "Expected stdout in: $msg")
+        synchronized(logged) {
+            assertTrue(logged.any { it.contains("Cannot open target binary") }, "Expected stderr logged: $logged")
+        }
+    }
+
+    @Test
     fun nonPositiveHandshakeTimeoutIsRejectedBeforeLaunching() {
         assertFailsWith<IllegalArgumentException> {
             R2Pipe.open(LaunchSpec(listOf("not-a-real-r2-executable")), startupTimeoutMs = 0)
@@ -209,6 +227,13 @@ internal object StdioProtocolPeer {
                 return
             }
             "early-eof" -> return
+            "early-eof-with-diagnostics" -> {
+                System.out.println("pre-ready banner")
+                System.out.flush()
+                System.err.println("ERROR: Cannot open target binary")
+                System.err.flush()
+                kotlin.system.exitProcess(42)
+            }
         }
         System.out.write(0)
         System.out.flush()

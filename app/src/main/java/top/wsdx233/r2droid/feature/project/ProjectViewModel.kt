@@ -219,6 +219,50 @@ class ProjectViewModel @Inject constructor(
     private var sectionSyncJob: Job? = null
     private var sectionSyncSession: R2PipeSession? = null
 
+    private sealed interface LastLaunchAttempt {
+        data class Analysis(
+            val filePath: String,
+            val analysisCmd: String,
+            val writable: Boolean,
+            val startupFlags: String,
+            val saveAsProject: Boolean,
+            val projectName: String,
+            val copyBinary: Boolean,
+            val writeCacheEnabled: Boolean
+        ) : LastLaunchAttempt
+
+        data class Restore(
+            val filePath: String,
+            val restore: R2PipeManager.PendingProjectRestore
+        ) : LastLaunchAttempt
+
+        data class CustomCommand(
+            val rawArgs: String
+        ) : LastLaunchAttempt
+    }
+
+    @Volatile
+    private var lastLaunchAttempt: LastLaunchAttempt? = null
+
+    private fun setErrorState(message: String) {
+        val firstLine = message.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty()
+        val currentLogs = top.wsdx233.r2droid.util.LogManager.logs.value
+        val alreadyLogged = firstLine.isNotEmpty() && currentLogs.lastOrNull()?.let {
+            it.type == top.wsdx233.r2droid.util.LogType.ERROR && it.message.contains(firstLine)
+        } == true
+        if (!alreadyLogged) {
+            top.wsdx233.r2droid.util.LogManager.log(top.wsdx233.r2droid.util.LogType.ERROR, message)
+        }
+        _uiState.value = ProjectUiState.Error(message)
+    }
+
+    fun canReconfigureFailedSession(): Boolean = lastLaunchAttempt is LastLaunchAttempt.Analysis
+
+    fun reconfigureFailedSession() {
+        val attempt = lastLaunchAttempt as? LastLaunchAttempt.Analysis ?: return
+        _uiState.value = ProjectUiState.Configuring(attempt.filePath)
+    }
+
     private val _uiState = MutableStateFlow<ProjectUiState>(ProjectUiState.Idle)
     val uiState: StateFlow<ProjectUiState> = _uiState.asStateFlow()
 
@@ -725,6 +769,7 @@ class ProjectViewModel @Inject constructor(
         // Consume pending restore immediately so intermediate session updates cannot re-trigger it.
         R2PipeManager.pendingFilePath = null
         R2PipeManager.pendingProjectRestore = null
+        lastLaunchAttempt = LastLaunchAttempt.Restore(path, restore)
         
         viewModelScope.launch {
             _uiState.value = ProjectUiState.Analyzing(isRestoring = true)
@@ -750,7 +795,7 @@ class ProjectViewModel @Inject constructor(
                 
                 val sessionId = openResult.getOrNull()
                 if (sessionId == null) {
-                    _uiState.value = ProjectUiState.Error(openResult.exceptionOrNull()?.message ?: "Unknown error")
+                    setErrorState(openResult.exceptionOrNull()?.message ?: "Unknown error")
                     return@launch
                 }
 
@@ -760,7 +805,7 @@ class ProjectViewModel @Inject constructor(
                     openedSession?.let {
                         R2PipeManager.closeSession(it, requireActive = false, discardWriteCache = true)
                     }
-                    _uiState.value = ProjectUiState.Error(
+                    setErrorState(
                         preparedResult.exceptionOrNull()?.message ?: "Failed to restore project script"
                     )
                     return@launch
@@ -815,6 +860,7 @@ class ProjectViewModel @Inject constructor(
     fun startCustomCommandSession() {
         val rawArgs = R2PipeManager.pendingCustomCommand ?: return
         R2PipeManager.pendingCustomCommand = null
+        lastLaunchAttempt = LastLaunchAttempt.CustomCommand(rawArgs)
         viewModelScope.launch {
             _uiState.value = ProjectUiState.Analyzing(isRestoring = false)
             clearLogs()
@@ -826,7 +872,7 @@ class ProjectViewModel @Inject constructor(
                     loadOverview()
                 }
             } else {
-                _uiState.value = ProjectUiState.Error(
+                setErrorState(
                     result.exceptionOrNull()?.message ?: "Unknown error"
                 )
             }
@@ -844,6 +890,16 @@ class ProjectViewModel @Inject constructor(
     ) {
          val currentState = _uiState.value
          if (currentState is ProjectUiState.Configuring) {
+             lastLaunchAttempt = LastLaunchAttempt.Analysis(
+                 filePath = currentState.filePath,
+                 analysisCmd = analysisCmd,
+                 writable = writable,
+                 startupFlags = startupFlags,
+                 saveAsProject = saveAsProject,
+                 projectName = projectName,
+                 copyBinary = copyBinary,
+                 writeCacheEnabled = writeCacheEnabled
+             )
              // 立即消费 pending 路径，避免 open() 过程中触发的 Initialize 将界面重置回配置/分析页
              R2PipeManager.pendingFilePath = null
              R2PipeManager.pendingAutoSaveProject = if (saveAsProject) {
@@ -874,7 +930,7 @@ class ProjectViewModel @Inject constructor(
                          }
                      }.getOrElse { error ->
                          R2PipeManager.pendingAutoSaveProject = null
-                         _uiState.value = ProjectUiState.Error(
+                         setErrorState(
                              error.message ?: context.getString(top.wsdx233.r2droid.R.string.home_error_open_file)
                          )
                          return@launch
@@ -925,7 +981,7 @@ class ProjectViewModel @Inject constructor(
                      
                  } else {
                      R2PipeManager.pendingAutoSaveProject = null
-                     _uiState.value = ProjectUiState.Error(openResult.exceptionOrNull()?.message ?: "Unknown error")
+                     setErrorState(openResult.exceptionOrNull()?.message ?: "Unknown error")
                  }
              }
          }
@@ -1150,7 +1206,7 @@ class ProjectViewModel @Inject constructor(
         val binInfoResult = repository.getOverview()
         if (activeToken !== R2PipeManager.activeSessionPipe || selection != R2PipeManager.sessionId) return false
         if (binInfoResult.isFailure) {
-            _uiState.value = ProjectUiState.Error("Failed to load binary info: ${binInfoResult.exceptionOrNull()?.message}")
+            setErrorState("Failed to load binary info: ${binInfoResult.exceptionOrNull()?.message}")
             return false
         }
 
@@ -1641,7 +1697,45 @@ class ProjectViewModel @Inject constructor(
     }
 
     fun retryLoadAll() {
-        loadOverview()
+        val active = R2PipeManager.activeSession()
+        if (active != null && active.isConnected.get() && active.pipe.isRunning()) {
+            if (active.isFridaSession) {
+                showFridaSession(currentOffset)
+            } else {
+                loadOverview()
+            }
+            return
+        }
+        if (active != null) {
+            reconnectCurrentSession(active, discardWriteCache = active.writeCacheEnabled)
+            return
+        }
+        when (val attempt = lastLaunchAttempt) {
+            is LastLaunchAttempt.Analysis -> {
+                _uiState.value = ProjectUiState.Configuring(attempt.filePath)
+                startAnalysisSession(
+                    analysisCmd = attempt.analysisCmd,
+                    writable = attempt.writable,
+                    startupFlags = attempt.startupFlags,
+                    saveAsProject = attempt.saveAsProject,
+                    projectName = attempt.projectName,
+                    copyBinary = attempt.copyBinary,
+                    writeCacheEnabled = attempt.writeCacheEnabled
+                )
+            }
+            is LastLaunchAttempt.Restore -> {
+                R2PipeManager.pendingFilePath = attempt.filePath
+                R2PipeManager.pendingProjectRestore = attempt.restore
+                startRestoreSession()
+            }
+            is LastLaunchAttempt.CustomCommand -> {
+                R2PipeManager.pendingCustomCommand = attempt.rawArgs
+                startCustomCommandSession()
+            }
+            null -> {
+                loadOverview()
+            }
+        }
     }
     
     // Generic command execution

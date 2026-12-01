@@ -1,5 +1,6 @@
 package org.radare.r2pipe.kotlin
 
+import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
@@ -27,6 +28,8 @@ class R2Pipe private constructor(
 
     private val closed = AtomicBoolean(false)
     private val commandLock = Any()
+    private val startupDiagnosticLock = Any()
+    private var startupStderr: StringBuilder? = StringBuilder()
 
     @Volatile
     private var activeStream: NullDelimitedInputStream? = null
@@ -35,9 +38,10 @@ class R2Pipe private constructor(
     private var resultBuffer: ByteBuffer = ByteBuffer.allocateDirect(INITIAL_RESULT_BUFFER_SIZE)
     private var overflowChunks: MutableList<ByteArray>? = null
     private var overflowSize: Int = 0
+    private val stderrThread: Thread
 
     init {
-        startDrainThread(
+        stderrThread = startDrainThread(
             name = "r2pipe-stderr",
             stream = process.errorStream,
             level = R2PipeLogLevel.WARNING,
@@ -133,27 +137,123 @@ class R2Pipe private constructor(
     }
 
     private fun awaitReadyMarker(timeoutMs: Long) {
+        val preReadyStdout = ByteArrayOutputStream()
+        var preReadyStdoutTruncated = false
         val ready = FutureTask<Unit> {
             while (true) {
-                when (stdout.readByte()) {
+                when (val byte = stdout.readByte()) {
                     -1 -> throw EOFException("R2 process terminated before initial ready marker")
                     0 -> break
+                    else -> synchronized(startupDiagnosticLock) {
+                        if (preReadyStdout.size() < MAX_STARTUP_DIAGNOSTIC_CHARS) {
+                            preReadyStdout.write(byte)
+                        } else {
+                            preReadyStdoutTruncated = true
+                        }
+                    }
                 }
             }
         }
         thread(name = "r2pipe-handshake", isDaemon = true, block = ready::run)
         try {
             ready.get(timeoutMs, TimeUnit.MILLISECONDS)
+            val preStdout = decodePreReadyStdout(preReadyStdout, preReadyStdoutTruncated)
+            if (preStdout.isNotBlank()) {
+                logger?.log(R2PipeLogLevel.INFO, "[r2pipe-startup-stdout] $preStdout")
+            }
         } catch (e: TimeoutException) {
-            throw IOException("Timed out after ${timeoutMs}ms waiting for the initial R2 ready marker (-q0)", e)
+            val preStdout = decodePreReadyStdout(preReadyStdout, preReadyStdoutTruncated)
+            if (preStdout.isNotBlank()) {
+                logger?.log(R2PipeLogLevel.WARNING, "[r2pipe-startup-stdout] $preStdout")
+            }
+            throw IOException(
+                buildStartupFailureMessage(
+                    baseMessage = "Timed out after ${timeoutMs}ms waiting for the initial R2 ready marker (-q0)",
+                    preReadyStdout = preStdout
+                ),
+                e
+            )
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             throw InterruptedIOException("Interrupted while waiting for the initial R2 ready marker").apply { initCause(e) }
         } catch (e: ExecutionException) {
-            throw e.cause ?: e
+            val cause = e.cause ?: e
+            if (cause is EOFException) {
+                awaitStartupDrainOnFailure()
+                val preStdout = decodePreReadyStdout(preReadyStdout, preReadyStdoutTruncated)
+                if (preStdout.isNotBlank()) {
+                    logger?.log(R2PipeLogLevel.WARNING, "[r2pipe-startup-stdout] $preStdout")
+                }
+                throw EOFException(
+                    buildStartupFailureMessage(
+                        baseMessage = cause.message ?: "R2 process terminated before initial ready marker",
+                        preReadyStdout = preStdout
+                    )
+                ).apply { initCause(cause) }
+            }
+            throw cause
         } finally {
+            synchronized(startupDiagnosticLock) {
+                startupStderr = null
+            }
             // open() terminates the child and closes stdout on failure; interrupt alone cannot cancel a pipe read.
             ready.cancel(true)
+        }
+    }
+
+    private fun awaitStartupDrainOnFailure() {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(STARTUP_DRAIN_TIMEOUT_MS)
+        while (System.nanoTime() < deadline) {
+            try {
+                process.exitValue()
+                break
+            } catch (_: IllegalThreadStateException) {
+                try {
+                    Thread.sleep(15L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return
+                }
+            }
+        }
+        try {
+            stderrThread.join(STARTUP_DRAIN_TIMEOUT_MS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun decodePreReadyStdout(buffer: ByteArrayOutputStream, truncated: Boolean): String {
+        val raw = synchronized(startupDiagnosticLock) {
+            buffer.toByteArray()
+        }
+        if (raw.isEmpty()) return ""
+        val decoded = String(raw, StandardCharsets.UTF_8).trim()
+        if (decoded.isEmpty()) return ""
+        return if (truncated) "$decoded ... (truncated)" else decoded
+    }
+
+    private fun buildStartupFailureMessage(baseMessage: String, preReadyStdout: String): String {
+        val exitCode = try {
+            process.exitValue()
+        } catch (_: IllegalThreadStateException) {
+            null
+        }
+        val capturedStderr = synchronized(startupDiagnosticLock) {
+            startupStderr?.toString()?.trim().orEmpty()
+        }
+        return buildString {
+            append(baseMessage)
+            if (exitCode != null) {
+                append(" (exit code ").append(exitCode).append(')')
+            }
+            if (capturedStderr.isNotEmpty()) {
+                append("\nstderr:\n").append(capturedStderr)
+            }
+            if (preReadyStdout.isNotEmpty()) {
+                append("\nstdout:\n").append(preReadyStdout)
+            }
         }
     }
 
@@ -275,11 +375,20 @@ class R2Pipe private constructor(
         stream: InputStream,
         level: R2PipeLogLevel,
         prefix: String
-    ) {
-        thread(name = name, isDaemon = true) {
+    ): Thread {
+        return thread(name = name, isDaemon = true) {
             try {
                 stream.bufferedReader(StandardCharsets.UTF_8).useLines { lines ->
                     lines.forEach { line ->
+                        synchronized(startupDiagnosticLock) {
+                            startupStderr?.let { buf ->
+                                if (buf.length < MAX_STARTUP_DIAGNOSTIC_CHARS) {
+                                    if (buf.isNotEmpty()) buf.append('\n')
+                                    val remaining = MAX_STARTUP_DIAGNOSTIC_CHARS - buf.length
+                                    buf.append(line.take(remaining))
+                                }
+                            }
+                        }
                         logger?.log(level, if (prefix.isEmpty()) line else "$prefix$line")
                     }
                 }
@@ -318,6 +427,7 @@ class R2Pipe private constructor(
             builder.redirectErrorStream(false)
             val process = builder.start()
             val stdout = StdioFrameSource(process.inputStream)
+            var pipe: R2Pipe? = null
             return try {
                 R2Pipe(
                     process = process,
@@ -325,8 +435,15 @@ class R2Pipe private constructor(
                     stdin = process.outputStream,
                     logger = logger,
                     processKiller = processKiller
-                ).also { it.awaitReadyMarker(startupTimeoutMs) }
+                ).also {
+                    pipe = it
+                    it.awaitReadyMarker(startupTimeoutMs)
+                }
             } catch (e: Exception) {
+                pipe?.let {
+                    it.running = false
+                    it.closed.set(true)
+                }
                 try {
                     processKiller.terminate(process, true)
                 } catch (cleanupError: Exception) {
@@ -349,6 +466,8 @@ class R2Pipe private constructor(
         }
 
         private const val DEFAULT_STARTUP_TIMEOUT_MS = 30_000L
+        private const val STARTUP_DRAIN_TIMEOUT_MS = 500L
+        private const val MAX_STARTUP_DIAGNOSTIC_CHARS = 4096
         private const val INITIAL_RESULT_BUFFER_SIZE = 512 * 1024
         private const val MAX_RETAINED_RESULT_BUFFER_SIZE = 4 * 1024 * 1024
         private const val OVERFLOW_CHUNK_SIZE = 256 * 1024
