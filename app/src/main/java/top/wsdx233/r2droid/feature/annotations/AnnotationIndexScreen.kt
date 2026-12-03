@@ -9,15 +9,19 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,8 +36,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -45,6 +49,7 @@ import top.wsdx233.r2droid.core.ui.components.AutoHideScrollbar
 import top.wsdx233.r2droid.core.ui.components.ListItemActions
 import top.wsdx233.r2droid.core.ui.components.SearchBar
 import top.wsdx233.r2droid.core.ui.components.UnifiedListItemWrapper
+import top.wsdx233.r2droid.ui.theme.LocalAppFont
 import top.wsdx233.r2droid.util.R2PipeManager
 
 internal enum class AnnotationIndex(@StringRes val title: Int, val alias: String, @StringRes val empty: Int) {
@@ -168,24 +173,89 @@ internal fun AnnotationIndexScreen(
 }
 
 @Composable
-private fun AnnotationIndexItem(index: AnnotationIndex, row: AnnotationRow, actions: ListItemActions) {
+internal fun AnnotationIndexItem(index: AnnotationIndex, row: AnnotationRow, actions: ListItemActions) {
     val address = annotationAddress(row.address)
+    val shape = RoundedCornerShape(12.dp)
+    val accent = when (index) {
+        AnnotationIndex.Bookmarks -> MaterialTheme.colorScheme.primary
+        AnnotationIndex.Comments -> MaterialTheme.colorScheme.tertiary
+        AnnotationIndex.Names -> MaterialTheme.colorScheme.secondary
+    }
     UnifiedListItemWrapper(
         title = row.text,
         address = row.address,
         fullText = if (index == AnnotationIndex.Bookmarks) address else "$address  ${row.text}",
-        actions = actions
+        actions = actions,
+        shape = shape,
+        elevation = 1.dp
     ) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-            if (index != AnnotationIndex.Bookmarks) {
-                Text(text = row.text, style = MaterialTheme.typography.bodyMedium)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            tonalElevation = 0.dp,
+            shape = shape
+        ) {
+            if (index == AnnotationIndex.Bookmarks) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = accent.copy(alpha = 0.12f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Bookmark,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier
+                                .padding(6.dp)
+                                .size(18.dp)
+                        )
+                    }
+                    Text(
+                        text = address,
+                        color = accent,
+                        fontFamily = LocalAppFont.current,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = row.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = accent.copy(alpha = 0.12f)
+                    ) {
+                        Text(
+                            text = address,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = LocalAppFont.current,
+                            color = accent,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
             }
-            Text(
-                text = address,
-                color = MaterialTheme.colorScheme.primary,
-                fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.labelMedium
-            )
         }
     }
 }

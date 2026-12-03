@@ -145,11 +145,12 @@ fun UnifiedListItemWrapper(
     var boxHeight by remember { mutableStateOf(0) }
     val density = LocalDensity.current
     val visited = address?.let { actions.isVisited?.invoke(it) } == true
+    val effectiveElevation = if (visited && showVisitedHighlight) maxOf(elevation, 2.dp) else elevation
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .shadow(elevation, shape)
+            .shadow(effectiveElevation, shape)
             .clip(shape)
             .background(
                 if (visited && showVisitedHighlight) {
@@ -181,13 +182,6 @@ fun UnifiedListItemWrapper(
                     }
                 },
                 onLongClick = { expanded = true }
-            )
-            .then(
-                if (visited && showVisitedHighlight) {
-                    Modifier.shadow(2.dp, shape)
-                } else {
-                    Modifier
-                }
             )
     ) {
         content()
