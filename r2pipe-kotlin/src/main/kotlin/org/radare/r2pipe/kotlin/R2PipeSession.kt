@@ -8,6 +8,37 @@ interface R2PipeSession : AutoCloseable {
     fun cmd(command: String): String
 
     /**
+     * Runs a temporary UTF-8 `.r2` script in this session and returns its output. The radare2 host
+     * must be able to read the temporary file at the same absolute path as this JVM.
+     * The file is deleted on a best-effort basis. Script syntax and line handling are those of
+     * radare2's `. <path>` command.
+     */
+    @Throws(IOException::class)
+    fun cmdScript(script: String): String = cmdScript(script, null)
+
+    /** Runs [script] using a temporary file in [directory], or in the JVM temporary directory. */
+    @Throws(IOException::class)
+    fun cmdScript(script: String, directory: File?): String {
+        requireNulFreeCommand(script)
+        val file = File.createTempFile("r2pipe-", ".r2", directory)
+        try {
+            val path = file.absolutePath
+            require(path.none { it == '"' || it.isISOControl() }) {
+                "The r2 script path must not contain quotes or control characters"
+            }
+            if (File.separatorChar == '/' && !(file.setReadable(false, false) && file.setReadable(true, true) &&
+                    file.setWritable(false, false) && file.setWritable(true, true))) {
+                throw IOException("Could not restrict permissions on the temporary r2 script")
+            }
+            file.writeText(script, Charsets.UTF_8)
+            // r2's raw-command quotes wrap the whole command, not the path argument.
+            return cmd("\". $path\"")
+        } finally {
+            file.delete()
+        }
+    }
+
+    /**
      * Executes a JSON-producing r2 command unchanged and parses the response into an [R2JsonValue].
      *
      * Pass the complete JSON-producing command including `j` (for example, `cmdj("pdj 10 @ 0x1000")`).

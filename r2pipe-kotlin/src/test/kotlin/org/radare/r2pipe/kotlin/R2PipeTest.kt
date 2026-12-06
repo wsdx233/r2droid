@@ -272,7 +272,7 @@ class R2PipeTest {
         }
 
         try {
-            R2Pipe.openStreams(hostToChildIn, childToHostOut, inherited = true).use { pipe ->
+            R2Pipe.openStreams(hostToChildIn, childToHostOut).use { pipe ->
                 assertEquals(128L, pipe.cmdj("ij").asObject()["core"]!!.asObject()["size"]!!.asLong())
                 assertEquals("echo:a;b", pipe.cmd("a\nb"))
                 assertEquals("", pipe.cmd(""))
@@ -283,6 +283,24 @@ class R2PipeTest {
             host.shutdownNow()
             runCatching { childToHostIn.close() }
             runCatching { hostToChildOut.close() }
+        }
+    }
+
+    @Test
+    fun inheritedOversizedRequestsNeverWriteAndLeaveSessionUsable() {
+        val replies = "ok\u0000next\u0000".byteInputStream()
+        val sent = java.io.ByteArrayOutputStream()
+        R2Pipe.openStreams(replies, sent, inheritedCommandLimit = 4).use { pipe ->
+            val oversized = "ééx"
+            val error = assertFailsWith<IllegalArgumentException> { pipe.cmd(oversized) }
+            assertTrue(error.message.orEmpty().contains("5 bytes"))
+            assertFailsWith<IllegalArgumentException> { pipe.cmdStream(oversized) }
+            assertEquals(0, sent.size())
+            assertTrue(pipe.isRunning())
+
+            assertEquals("ok", pipe.cmdStream("éé").bufferedReader().use { it.readText() })
+            assertEquals("next", pipe.cmd("?V"))
+            assertEquals("éé?V", sent.toString("UTF-8"))
         }
     }
 

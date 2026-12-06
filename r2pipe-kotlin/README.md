@@ -9,6 +9,7 @@ Kotlin/JVM implementation of the `r2pipe` protocol for [radare2](https://github.
 - **HTTP (`R2PipeHttp.connect` / `R2PipeHttp.spawn`)**: talks to a remote or spawned `radare2 -qc=H` HTTP(S) server
 - **Built-in JSON (`cmdj` / `R2Json`)**: zero-dependency RFC 8259 parser that preserves exact 64-bit unsigned integer text, plus `cmdj(command) { ... }` to plug in any JSON library (`kotlinx.serialization`, Jackson, Gson, `org.json`, etc.)
 - **Streaming responses (`cmdStream`)**: incremental `InputStream` access for large outputs
+- **Scripts (`cmdScript`)**: run a temporary `.r2` file when the host shares the local filesystem
 - **JVM & Android compatible**: pure JVM library (JDK 17 toolchain) with no Android SDK dependency, using OkHttp internally so HTTP cancellation and TLS work uniformly on desktop JVM and Android (API 24+)
 - **Java interoperability**: annotated with `@JvmStatic`, `@JvmOverloads`, `@JvmField`, and `@Throws`
 - **Pluggable hooks**: `LaunchSpec`, `ProcessKiller`, `R2PipeLogger`, and `R2PipeHttpOptions`
@@ -105,7 +106,16 @@ val rawObject = r2.cmdj("ij") { text -> Json.decodeFromString<BinInfo>(text) }
 - `close()` / `quit()` gracefully sends `q\n` and closes `stdin`, waits briefly for clean exit, and falls back to `ProcessKiller.terminate(process, force = false)` if the process is still alive. `forceClose()` terminates immediately and can escalate after a graceful `close()`.
 - Closing an inherited `#!pipe` session releases only the local stream handles and does not stop the host radare2 process.
 - LF, CRLF, and CR inside commands are normalized to `;` so each call sends one frame. Embedded NUL bytes are rejected before dispatch without invalidating the session.
+- Inherited requests are limited to 4096 UTF-8 bytes on Linux/Android, 512 on other POSIX platforms, or 8191 on Windows named pipes. `cmd` and `cmdStream` reject oversized requests before writing, leaving the session usable. Use `cmdScript` for longer input.
 - Because `r2 -q0` uses NUL as the frame terminator, **output must not contain NUL bytes**. Use `p8` (hex text) rather than raw `pr` when reading arbitrary binary data.
+
+### Long commands and scripts
+
+```kotlin
+r2.cmdScript(scriptText) // or cmdScript(scriptText, sharedTempDirectory)
+```
+
+This runs `. <path>` in the same session and returns the script output. The radare2 host must be able to read the temporary UTF-8 file at the same absolute path as the JVM. On POSIX the file is owner-only. The client attempts to delete it after execution; line handling follows radare2's script syntax.
 
 ## HTTP lifecycle
 

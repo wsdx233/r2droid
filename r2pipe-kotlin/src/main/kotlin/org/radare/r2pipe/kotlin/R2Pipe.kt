@@ -24,7 +24,7 @@ class R2Pipe private constructor(
     private val process: Process?,
     private val stdout: StdioFrameSource,
     private val stdin: OutputStream,
-    private val inherited: Boolean,
+    private val inheritedCommandLimit: Int?,
     private val logger: R2PipeLogger?,
     private val processKiller: ProcessKiller
 ) : R2PipeSession {
@@ -55,10 +55,10 @@ class R2Pipe private constructor(
     }
 
     override fun cmd(command: String): String = synchronized(commandLock) {
-        ensureCommandAvailable(command)
+        val payload = prepareCommand(command)
         try {
             val stream = beginResponse()
-            writeCommand(command)
+            writeCommand(payload)
             readUntilNull(stream)
         } catch (e: Exception) {
             forceClose()
@@ -67,10 +67,10 @@ class R2Pipe private constructor(
     }
 
     override fun cmdStream(command: String): InputStream = synchronized(commandLock) {
-        ensureCommandAvailable(command)
+        val payload = prepareCommand(command)
         try {
             val stream = beginResponse()
-            writeCommand(command)
+            writeCommand(payload)
             stream
         } catch (e: Exception) {
             forceClose()
@@ -106,12 +106,21 @@ class R2Pipe private constructor(
         }
     }
 
-    private fun ensureCommandAvailable(command: String) {
+    private fun prepareCommand(command: String): ByteArray {
         if (!isRunning()) {
             throw IllegalStateException("R2 process is not running")
         }
         check(activeStream == null) { "The previous R2 response stream is still active" }
         requireNulFreeCommand(command)
+        val normalized = normalizeCommand(command)
+        val payload = if (inheritedCommandLimit == null || normalized.isEmpty()) "$normalized\n" else normalized
+        val bytes = payload.toByteArray(StandardCharsets.UTF_8)
+        if (inheritedCommandLimit != null) {
+            require(bytes.size <= inheritedCommandLimit) {
+                "Inherited R2 command is ${bytes.size} bytes; limit is $inheritedCommandLimit bytes. Use cmdScript() for longer commands."
+            }
+        }
+        return bytes
     }
 
     private fun beginResponse(): NullDelimitedInputStream {
@@ -273,15 +282,9 @@ class R2Pipe private constructor(
         }
     }
 
-    private fun writeCommand(command: String) {
-        val normalized = normalizeCommand(command)
-        // Inherited #!pipe hosts read each command with a single read() call, so write the full payload in one call.
-        val payload = if (inherited) {
-            if (normalized.isEmpty()) "\n" else normalized
-        } else {
-            "$normalized\n"
-        }
-        stdin.write(payload.toByteArray(StandardCharsets.UTF_8))
+    private fun writeCommand(payload: ByteArray) {
+        // Inherited #!pipe hosts treat each read() as a complete command.
+        stdin.write(payload)
         stdin.flush()
     }
 
@@ -460,7 +463,7 @@ class R2Pipe private constructor(
                     process = process,
                     stdout = stdout,
                     stdin = process.outputStream,
-                    inherited = false,
+                    inheritedCommandLimit = null,
                     logger = logger,
                     processKiller = processKiller
                 ).also {
@@ -498,7 +501,8 @@ class R2Pipe private constructor(
          * (POSIX) or `R2PIPE_PATH` / `r2pipe_path` (Windows named pipe).
          *
          * Closing an inherited session releases only the local stream handles and does not stop
-         * the host radare2 process.
+         * the host radare2 process. Commands exceeding the transport's single-write limit are
+         * rejected before dispatch; see [R2PipeSession.cmdScript] for larger requests.
          */
         @JvmStatic
         @JvmOverloads
@@ -520,7 +524,7 @@ class R2Pipe private constructor(
                     openStreams(
                         input = Channels.newInputStream(channel),
                         output = Channels.newOutputStream(channel),
-                        inherited = true,
+                        inheritedCommandLimit = HOST_COMMAND_LIMIT,
                         logger = logger
                     )
                 } catch (e: Exception) {
@@ -552,20 +556,20 @@ class R2Pipe private constructor(
                 }
                 throw e
             }
-            return openStreams(input = input, output = output, inherited = true, logger = logger)
+            return openStreams(input = input, output = output, logger = logger)
         }
 
         internal fun openStreams(
             input: InputStream,
             output: OutputStream,
-            inherited: Boolean = true,
+            inheritedCommandLimit: Int = posixInheritedCommandLimit(),
             logger: R2PipeLogger? = null
         ): R2Pipe {
             return R2Pipe(
                 process = null,
                 stdout = StdioFrameSource(input),
                 stdin = output,
-                inherited = inherited,
+                inheritedCommandLimit = inheritedCommandLimit,
                 logger = logger,
                 processKiller = ProcessKiller.DEFAULT
             )
@@ -609,6 +613,12 @@ class R2Pipe private constructor(
             throw IOException("Failed to open inherited pipe descriptor R2PIPE_OUT=$fd", lastError)
         }
 
+        // Linux (including Android) fixes PIPE_BUF at 4096. Without native fpathconf on other
+        // POSIX JVMs, use the portable POSIX minimum. Windows uses message-mode named pipes.
+        private fun posixInheritedCommandLimit(): Int =
+            if (System.getProperty("os.name").equals("Linux", ignoreCase = true)) 4096 else 512
+
+        private const val HOST_COMMAND_LIMIT = 8191
         private val QUIT_COMMAND_BYTES = "q\n".toByteArray(StandardCharsets.UTF_8)
         private const val GRACEFUL_SHUTDOWN_TIMEOUT_MS = 500L
         private const val STARTUP_DRAIN_TIMEOUT_MS = 500L
