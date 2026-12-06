@@ -1,16 +1,14 @@
-import org.radare.r2pipe.kotlin.LaunchSpec
+package org.radare.r2pipe.kotlin.examples.http
+
 import org.radare.r2pipe.kotlin.R2PipeHttp
-import java.io.File
 
-fun main() {
-    val port = 9090
-    val launchSpec = LaunchSpec(
-        command = listOf("radare2", "-qc=H", "-e", "http.port=$port", "/bin/ls"),
-        workingDirectory = File(".")
-    )
+fun main(args: Array<String>) {
+    val target = args.firstOrNull() ?: "malloc://512"
 
-    R2PipeHttp.spawn(launchSpec, port = port).use { r2 ->
-        println(r2.cmd("ij"))
+    R2PipeHttp.spawn(target, flags = listOf("-N")).use { r2 ->
+        println("Connected to: ${r2.serverUrl}")
+        val info = r2.cmdj("ij").asObject()
+        println("Format: ${info["core"]?.asObject()?.get("format")?.asString()}")
         println(r2.cmd("px 32"))
     }
 }

@@ -2,11 +2,15 @@ package org.radare.r2pipe.kotlin
 
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
 import java.io.OutputStream
-import java.nio.ByteBuffer
+import java.io.RandomAccessFile
+import java.nio.channels.Channels
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
@@ -17,9 +21,10 @@ import kotlin.concurrent.thread
 import kotlin.math.min
 
 class R2Pipe private constructor(
-    private val process: Process,
+    private val process: Process?,
     private val stdout: StdioFrameSource,
     private val stdin: OutputStream,
+    private val inherited: Boolean,
     private val logger: R2PipeLogger?,
     private val processKiller: ProcessKiller
 ) : R2PipeSession {
@@ -29,24 +34,24 @@ class R2Pipe private constructor(
     private val closed = AtomicBoolean(false)
     private val commandLock = Any()
     private val startupDiagnosticLock = Any()
-    private var startupStderr: StringBuilder? = StringBuilder()
+    private var startupStderr: StringBuilder? = if (process != null) StringBuilder() else null
 
     @Volatile
     private var activeStream: NullDelimitedInputStream? = null
 
-    private val readBuffer: ByteBuffer = ByteBuffer.allocate(StdioFrameSource.BUFFER_SIZE)
-    private var resultBuffer: ByteBuffer = ByteBuffer.allocateDirect(INITIAL_RESULT_BUFFER_SIZE)
-    private var overflowChunks: MutableList<ByteArray>? = null
-    private var overflowSize: Int = 0
-    private val stderrThread: Thread
+    private val readChunk = ByteArray(READ_CHUNK_SIZE)
+    private var resultBytes = ByteArray(INITIAL_RESULT_BUFFER_SIZE)
+    private val stderrThread: Thread?
 
     init {
-        stderrThread = startDrainThread(
-            name = "r2pipe-stderr",
-            stream = process.errorStream,
-            level = R2PipeLogLevel.WARNING,
-            prefix = ""
-        )
+        stderrThread = process?.let {
+            startDrainThread(
+                name = "r2pipe-stderr",
+                stream = it.errorStream,
+                level = R2PipeLogLevel.WARNING,
+                prefix = ""
+            )
+        }
     }
 
     override fun cmd(command: String): String = synchronized(commandLock) {
@@ -57,7 +62,7 @@ class R2Pipe private constructor(
             readUntilNull(stream)
         } catch (e: Exception) {
             forceClose()
-            throw RuntimeException("Cmd execution failed: ${e.message}", e)
+            throw if (e is R2PipeException) e else R2PipeException("Cmd execution failed: ${e.message}", e)
         }
     }
 
@@ -69,14 +74,15 @@ class R2Pipe private constructor(
             stream
         } catch (e: Exception) {
             forceClose()
-            throw RuntimeException("Cmd stream failed: ${e.message}", e)
+            throw if (e is R2PipeException) e else R2PipeException("Cmd stream failed: ${e.message}", e)
         }
     }
 
     override fun interrupt() {
         if (!running) return
+        val currentProcess = process ?: return
         try {
-            processKiller.interrupt(process)
+            processKiller.interrupt(currentProcess)
         } catch (_: Exception) {
         }
     }
@@ -91,12 +97,12 @@ class R2Pipe private constructor(
 
     override fun isRunning(): Boolean {
         if (!running) return false
-        return try {
-            process.exitValue()
+        val currentProcess = process ?: return true
+        return if (currentProcess.isAliveCompat()) {
+            true
+        } else {
             running = false
             false
-        } catch (_: IllegalThreadStateException) {
-            true
         }
     }
 
@@ -118,22 +124,42 @@ class R2Pipe private constructor(
 
     private fun shutdown(force: Boolean) {
         running = false
+        val currentProcess = process
         if (!closed.compareAndSet(false, true)) {
-            if (force) {
-                try {
-                    process.exitValue()
-                } catch (_: IllegalThreadStateException) {
-                    processKiller.terminate(process, true)
-                }
+            if (force && currentProcess != null && currentProcess.isAliveCompat()) {
+                processKiller.terminate(currentProcess, true)
             }
             return
         }
         activeStream = null
+        if (currentProcess == null) {
+            closeStreams()
+            return
+        }
         try {
-            processKiller.terminate(process, force)
+            if (force) {
+                processKiller.terminate(currentProcess, true)
+            } else {
+                requestGracefulExit(currentProcess)
+            }
         } finally {
             closeStreams()
         }
+    }
+
+    private fun requestGracefulExit(currentProcess: Process) {
+        if (!currentProcess.isAliveCompat()) return
+        try {
+            stdin.write(QUIT_COMMAND_BYTES)
+            stdin.flush()
+        } catch (_: Exception) {
+        }
+        try {
+            stdin.close()
+        } catch (_: Exception) {
+        }
+        if (currentProcess.waitForExitCompat(GRACEFUL_SHUTDOWN_TIMEOUT_MS)) return
+        processKiller.terminate(currentProcess, false)
     }
 
     private fun awaitReadyMarker(timeoutMs: Long) {
@@ -202,22 +228,10 @@ class R2Pipe private constructor(
     }
 
     private fun awaitStartupDrainOnFailure() {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(STARTUP_DRAIN_TIMEOUT_MS)
-        while (System.nanoTime() < deadline) {
-            try {
-                process.exitValue()
-                break
-            } catch (_: IllegalThreadStateException) {
-                try {
-                    Thread.sleep(15L)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return
-                }
-            }
-        }
+        val currentProcess = process ?: return
+        currentProcess.waitForExitCompat(STARTUP_DRAIN_TIMEOUT_MS)
         try {
-            stderrThread.join(STARTUP_DRAIN_TIMEOUT_MS)
+            stderrThread?.join(STARTUP_DRAIN_TIMEOUT_MS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         } catch (_: Exception) {
@@ -235,10 +249,12 @@ class R2Pipe private constructor(
     }
 
     private fun buildStartupFailureMessage(baseMessage: String, preReadyStdout: String): String {
-        val exitCode = try {
-            process.exitValue()
-        } catch (_: IllegalThreadStateException) {
-            null
+        val exitCode = process?.let {
+            try {
+                it.exitValue()
+            } catch (_: IllegalThreadStateException) {
+                null
+            }
         }
         val capturedStderr = synchronized(startupDiagnosticLock) {
             startupStderr?.toString()?.trim().orEmpty()
@@ -257,102 +273,62 @@ class R2Pipe private constructor(
         }
     }
 
-
     private fun writeCommand(command: String) {
-        val request = if ('\n' in command || '\r' in command) {
-            buildString(command.length) {
-                var previousWasCarriageReturn = false
-                for (character in command) {
-                    if (character != '\n' || !previousWasCarriageReturn) {
-                        append(if (character == '\n' || character == '\r') ';' else character)
-                    }
-                    previousWasCarriageReturn = character == '\r'
-                }
-            }
+        val normalized = normalizeCommand(command)
+        // Inherited #!pipe hosts read each command with a single read() call, so write the full payload in one call.
+        val payload = if (inherited) {
+            if (normalized.isEmpty()) "\n" else normalized
         } else {
-            command
+            "$normalized\n"
         }
-        stdin.write(request.toByteArray(StandardCharsets.UTF_8))
-        stdin.write('\n'.code)
+        stdin.write(payload.toByteArray(StandardCharsets.UTF_8))
         stdin.flush()
     }
 
+    private fun normalizeCommand(command: String): String {
+        if ('\n' !in command && '\r' !in command) return command
+        return buildString(command.length) {
+            var previousWasCarriageReturn = false
+            for (character in command) {
+                if (character != '\n' || !previousWasCarriageReturn) {
+                    append(if (character == '\n' || character == '\r') ';' else character)
+                }
+                previousWasCarriageReturn = character == '\r'
+            }
+        }
+    }
+
     private fun readUntilNull(stream: InputStream): String {
-        resetResultBuffer()
+        var length = 0
+        var buffer = resultBytes
         while (true) {
-            val count = stream.read(readBuffer.array(), 0, readBuffer.capacity())
+            val count = stream.read(readChunk, 0, readChunk.size)
             if (count == -1) break
-            readBuffer.clear()
-            readBuffer.limit(count)
-            appendResult(readBuffer)
+            if (count == 0) continue
+            val needed = length.toLong() + count.toLong()
+            if (needed > MAX_ARRAY_SIZE) {
+                throw IOException("R2 command output is too large: $needed bytes")
+            }
+            if (needed > buffer.size) {
+                buffer = growBuffer(buffer, needed.toInt())
+            }
+            System.arraycopy(readChunk, 0, buffer, length, count)
+            length += count
         }
-        return finishResult()
+        resultBytes = if (buffer.size <= MAX_RETAINED_RESULT_BUFFER_SIZE) {
+            buffer
+        } else {
+            ByteArray(INITIAL_RESULT_BUFFER_SIZE)
+        }
+        return if (length == 0) "" else String(buffer, 0, length, StandardCharsets.UTF_8)
     }
 
-    private fun resetResultBuffer() {
-        resultBuffer.clear()
-        overflowChunks = null
-        overflowSize = 0
-    }
-
-
-    private fun appendResult(source: ByteBuffer) {
-        val length = source.remaining()
-        if (length == 0) return
-
-        val needed = resultBuffer.position() + length
-        if (overflowChunks == null && needed <= MAX_RETAINED_RESULT_BUFFER_SIZE) {
-            ensureResultCapacity(needed)
-            resultBuffer.put(source)
-            return
+    private fun growBuffer(current: ByteArray, needed: Int): ByteArray {
+        var newSize = current.size.toLong()
+        while (newSize < needed) {
+            newSize = min(newSize * 2, MAX_ARRAY_SIZE.toLong())
         }
-
-        val chunks = overflowChunks ?: mutableListOf<ByteArray>().also { overflowChunks = it }
-        while (source.hasRemaining()) {
-            val chunkSize = min(source.remaining(), OVERFLOW_CHUNK_SIZE)
-            val chunk = ByteArray(chunkSize)
-            source.get(chunk)
-            chunks += chunk
-            overflowSize += chunkSize
-        }
-    }
-
-    private fun ensureResultCapacity(needed: Int) {
-        if (needed <= resultBuffer.capacity()) return
-
-        var newSize = resultBuffer.capacity()
-        while (newSize < needed && newSize < MAX_RETAINED_RESULT_BUFFER_SIZE) {
-            newSize *= 2
-        }
-        newSize = min(newSize, MAX_RETAINED_RESULT_BUFFER_SIZE)
-
-        val newBuffer = ByteBuffer.allocateDirect(newSize)
-        resultBuffer.flip()
-        newBuffer.put(resultBuffer)
-        resultBuffer = newBuffer
-    }
-
-    private fun finishResult(): String {
-        val retainedSize = resultBuffer.position()
-        val totalSize = retainedSize.toLong() + overflowSize.toLong()
-        if (totalSize == 0L) return ""
-        if (totalSize > Int.MAX_VALUE) {
-            throw IOException("R2 command output is too large: $totalSize bytes")
-        }
-
-        val bytes = ByteArray(totalSize.toInt())
-        resultBuffer.flip()
-        resultBuffer.get(bytes, 0, retainedSize)
-
-        var offset = retainedSize
-        overflowChunks?.forEach { chunk ->
-            System.arraycopy(chunk, 0, bytes, offset, chunk.size)
-            offset += chunk.size
-        }
-        overflowChunks = null
-        overflowSize = 0
-
-        return String(bytes, StandardCharsets.UTF_8)
+        return current.copyOf(newSize.toInt())
     }
 
     private fun closeStreams() {
@@ -364,9 +340,11 @@ class R2Pipe private constructor(
             stdout.close()
         } catch (_: Exception) {
         }
-        try {
-            process.errorStream.close()
-        } catch (_: Exception) {
+        process?.let {
+            try {
+                it.errorStream.close()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -401,6 +379,53 @@ class R2Pipe private constructor(
     }
 
     companion object {
+        const val DEFAULT_R2_PATH = "radare2"
+        const val DEFAULT_STARTUP_TIMEOUT_MS = 30_000L
+
+        /**
+         * Spawns a local `radare2 -q0` process for [target].
+         *
+         * Pass `"-"` for a scratch session or an IO URI such as `"malloc://512"`.
+         */
+        @JvmStatic
+        @JvmOverloads
+        @Throws(IOException::class)
+        fun open(
+            target: String,
+            flags: List<String> = emptyList(),
+            r2Path: String = DEFAULT_R2_PATH,
+            workingDirectory: File? = null,
+            environment: Map<String, String> = emptyMap(),
+            startupTimeoutMs: Long = DEFAULT_STARTUP_TIMEOUT_MS,
+            logger: R2PipeLogger? = null,
+            processKiller: ProcessKiller = ProcessKiller.DEFAULT
+        ): R2Pipe {
+            require(target.isNotEmpty()) {
+                "target must not be empty; use R2Pipe.openInherited() for #!pipe sessions or \"-\" for a scratch session"
+            }
+            requireNulFreeArgument("target", target)
+            require(r2Path.isNotBlank()) { "r2Path must not be blank" }
+            requireNulFreeArgument("r2Path", r2Path)
+            flags.forEach { requireNulFreeArgument("flag", it) }
+
+            val command = buildList(flags.size + 3) {
+                add(r2Path)
+                add("-q0")
+                addAll(flags)
+                add(target)
+            }
+            return open(
+                launchSpec = LaunchSpec(
+                    command = command,
+                    workingDirectory = workingDirectory,
+                    environment = environment
+                ),
+                startupTimeoutMs = startupTimeoutMs,
+                logger = logger,
+                processKiller = processKiller
+            )
+        }
+
         @JvmStatic
         @JvmOverloads
         @Throws(IOException::class)
@@ -420,9 +445,11 @@ class R2Pipe private constructor(
             logger: R2PipeLogger? = null,
             processKiller: ProcessKiller = ProcessKiller.DEFAULT
         ): R2Pipe {
+            require(launchSpec.command.isNotEmpty()) { "LaunchSpec command must not be empty" }
             require(startupTimeoutMs > 0) { "startupTimeoutMs must be positive" }
             val builder = ProcessBuilder(launchSpec.command)
             launchSpec.workingDirectory?.let(builder::directory)
+            stripInheritedPipeEnvironment(builder.environment(), launchSpec.environment)
             builder.environment().putAll(launchSpec.environment)
             builder.redirectErrorStream(false)
             val process = builder.start()
@@ -433,6 +460,7 @@ class R2Pipe private constructor(
                     process = process,
                     stdout = stdout,
                     stdin = process.outputStream,
+                    inherited = false,
                     logger = logger,
                     processKiller = processKiller
                 ).also {
@@ -465,12 +493,129 @@ class R2Pipe private constructor(
             }
         }
 
-        private const val DEFAULT_STARTUP_TIMEOUT_MS = 30_000L
+        /**
+         * Attaches to an inherited `#!pipe` session exported by radare2 via `R2PIPE_IN`/`R2PIPE_OUT`
+         * (POSIX) or `R2PIPE_PATH` / `r2pipe_path` (Windows named pipe).
+         *
+         * Closing an inherited session releases only the local stream handles and does not stop
+         * the host radare2 process.
+         */
+        @JvmStatic
+        @JvmOverloads
+        @Throws(IOException::class)
+        fun openInherited(
+            logger: R2PipeLogger? = null,
+            environment: Map<String, String> = System.getenv()
+        ): R2Pipe {
+            val pipePath = lookupEnvIgnoreCase(environment, "R2PIPE_PATH")?.trim()
+            if (!pipePath.isNullOrEmpty()) {
+                val fullPath = if (pipePath.startsWith("\\\\.\\pipe\\", ignoreCase = true)) {
+                    pipePath
+                } else {
+                    "\\\\.\\pipe\\$pipePath"
+                }
+                val raf = RandomAccessFile(fullPath, "rw")
+                val channel = raf.channel
+                return try {
+                    openStreams(
+                        input = Channels.newInputStream(channel),
+                        output = Channels.newOutputStream(channel),
+                        inherited = true,
+                        logger = logger
+                    )
+                } catch (e: Exception) {
+                    try {
+                        raf.close()
+                    } catch (cleanupError: Exception) {
+                        e.addSuppressed(cleanupError)
+                    }
+                    throw e
+                }
+            }
+
+            val inFdRaw = lookupEnvIgnoreCase(environment, "R2PIPE_IN")?.trim()
+            val outFdRaw = lookupEnvIgnoreCase(environment, "R2PIPE_OUT")?.trim()
+            if (inFdRaw.isNullOrEmpty() || outFdRaw.isNullOrEmpty()) {
+                throw IOException("Not running inside a radare2 #!pipe session: R2PIPE_IN and R2PIPE_OUT are not set")
+            }
+            val inFd = parsePositiveFd("R2PIPE_IN", inFdRaw)
+            val outFd = parsePositiveFd("R2PIPE_OUT", outFdRaw)
+
+            val input = openPosixFdInput(inFd)
+            val output = try {
+                openPosixFdOutput(outFd)
+            } catch (e: Exception) {
+                try {
+                    input.close()
+                } catch (cleanupError: Exception) {
+                    e.addSuppressed(cleanupError)
+                }
+                throw e
+            }
+            return openStreams(input = input, output = output, inherited = true, logger = logger)
+        }
+
+        internal fun openStreams(
+            input: InputStream,
+            output: OutputStream,
+            inherited: Boolean = true,
+            logger: R2PipeLogger? = null
+        ): R2Pipe {
+            return R2Pipe(
+                process = null,
+                stdout = StdioFrameSource(input),
+                stdin = output,
+                inherited = inherited,
+                logger = logger,
+                processKiller = ProcessKiller.DEFAULT
+            )
+        }
+
+        private fun lookupEnvIgnoreCase(env: Map<String, String>, key: String): String? {
+            return env[key] ?: env.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
+        }
+
+        private fun parsePositiveFd(name: String, raw: String): Int {
+            val fd = raw.toIntOrNull()
+            if (fd == null || fd <= 0) {
+                throw IOException("$name must be a positive integer file descriptor, got '$raw'")
+            }
+            return fd
+        }
+
+        private fun openPosixFdInput(fd: Int): InputStream {
+            val candidates = listOf(File("/dev/fd/$fd"), File("/proc/self/fd/$fd"))
+            var lastError: IOException? = null
+            for (candidate in candidates) {
+                try {
+                    return FileInputStream(candidate)
+                } catch (e: IOException) {
+                    lastError = e
+                }
+            }
+            throw IOException("Failed to open inherited pipe descriptor R2PIPE_IN=$fd", lastError)
+        }
+
+        private fun openPosixFdOutput(fd: Int): OutputStream {
+            val candidates = listOf(File("/dev/fd/$fd"), File("/proc/self/fd/$fd"))
+            var lastError: IOException? = null
+            for (candidate in candidates) {
+                try {
+                    return FileOutputStream(candidate)
+                } catch (e: IOException) {
+                    lastError = e
+                }
+            }
+            throw IOException("Failed to open inherited pipe descriptor R2PIPE_OUT=$fd", lastError)
+        }
+
+        private val QUIT_COMMAND_BYTES = "q\n".toByteArray(StandardCharsets.UTF_8)
+        private const val GRACEFUL_SHUTDOWN_TIMEOUT_MS = 500L
         private const val STARTUP_DRAIN_TIMEOUT_MS = 500L
         private const val MAX_STARTUP_DIAGNOSTIC_CHARS = 4096
-        private const val INITIAL_RESULT_BUFFER_SIZE = 512 * 1024
-        private const val MAX_RETAINED_RESULT_BUFFER_SIZE = 4 * 1024 * 1024
-        private const val OVERFLOW_CHUNK_SIZE = 256 * 1024
-
+        private const val READ_CHUNK_SIZE = 16 * 1024
+        private const val INITIAL_RESULT_BUFFER_SIZE = 8 * 1024
+        private const val MAX_RETAINED_RESULT_BUFFER_SIZE = 256 * 1024
+        private const val MAX_ARRAY_SIZE = Int.MAX_VALUE - 8
     }
 }

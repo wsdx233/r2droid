@@ -8,6 +8,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -21,15 +22,22 @@ import kotlin.concurrent.thread
 class R2PipeHttp private constructor(
     private val baseUrl: HttpUrl,
     private val process: Process?,
+    private val options: R2PipeHttpOptions,
     private val logger: R2PipeLogger?,
     private val processKiller: ProcessKiller
 ) : R2PipeSession {
+    /** Normalized base URL of the radare2 HTTP server. */
+    val serverUrl: String
+        get() = baseUrl.toString()
+
     @Volatile
     private var running = true
 
-    private val commandEndpoint = baseUrl.newBuilder()
-        .encodedPath(baseUrl.encodedPath.trimEnd('/') + "/cmd/")
-        .build()
+    private val commandEndpoint = run {
+        val trimmed = baseUrl.encodedPath.trimEnd('/')
+        val cmdPath = if (trimmed.endsWith("/cmd")) "$trimmed/" else "$trimmed/cmd/"
+        baseUrl.newBuilder().encodedPath(cmdPath).build()
+    }
     private val requestLock = Any()
     private val startupDiagnosticLock = Any()
     private var startupStderr: StringBuilder? = StringBuilder()
@@ -42,8 +50,8 @@ class R2PipeHttp private constructor(
     private var closed = false
     private val activeRequests = mutableMapOf<Call, HttpResponseInputStream?>()
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.MINUTES)
+        .connectTimeout(options.connectTimeoutMs, TimeUnit.MILLISECONDS)
+        .readTimeout(options.readTimeoutMs, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
         .addNetworkInterceptor { chain ->
             // Fail at the wire response, before OkHttp can redirect or replay a 503 (Retry-After: 0).
@@ -62,7 +70,7 @@ class R2PipeHttp private constructor(
             openResponse(call).bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
         } catch (e: Exception) {
             updateRunningState()
-            throw RuntimeException("HTTP cmd failed: ${e.message}", e)
+            throw if (e is R2PipeException) e else R2PipeException("HTTP cmd failed: ${e.message}", e)
         }
     }
 
@@ -72,7 +80,7 @@ class R2PipeHttp private constructor(
             openResponse(call)
         } catch (e: Exception) {
             updateRunningState()
-            throw RuntimeException("HTTP cmd stream failed: ${e.message}", e)
+            throw if (e is R2PipeException) e else R2PipeException("HTTP cmd stream failed: ${e.message}", e)
         }
     }
 
@@ -100,13 +108,7 @@ class R2PipeHttp private constructor(
         if (!closeRequests()) return
         try {
             val currentProcess = process ?: return
-            val processExited = try {
-                currentProcess.exitValue()
-                true
-            } catch (_: IllegalThreadStateException) {
-                false
-            }
-            if (!processExited) {
+            if (currentProcess.isAliveCompat()) {
                 try {
                     httpClient.newBuilder()
                         .connectTimeout(1, TimeUnit.SECONDS)
@@ -117,9 +119,11 @@ class R2PipeHttp private constructor(
                         .execute().use { }
                 } catch (_: Exception) {
                 }
+                if (!currentProcess.waitForExitCompat(GRACEFUL_SHUTDOWN_TIMEOUT_MS)) {
+                    processKiller.terminate(currentProcess, false)
+                }
             }
             closeProcessStreams(currentProcess)
-            processKiller.terminate(currentProcess, false)
         } finally {
             shutdownHttpClient()
         }
@@ -139,16 +143,12 @@ class R2PipeHttp private constructor(
 
     override fun isRunning(): Boolean {
         if (!running) return false
-        return if (process == null) {
+        val currentProcess = process ?: return true
+        return if (currentProcess.isAliveCompat()) {
             true
         } else {
-            try {
-                process.exitValue()
-                running = false
-                false
-            } catch (_: IllegalThreadStateException) {
-                true
-            }
+            running = false
+            false
         }
     }
 
@@ -159,17 +159,18 @@ class R2PipeHttp private constructor(
     }
 
     private fun updateRunningState() {
-        if (process == null) return
-        try {
-            process.exitValue()
+        val currentProcess = process ?: return
+        if (!currentProcess.isAliveCompat()) {
             running = false
-        } catch (_: IllegalThreadStateException) {
         }
     }
 
     private fun commandRequest(command: String): Request {
         requireNulFreeCommand(command)
         val request = Request.Builder()
+        options.headers.forEach { (name, value) ->
+            request.header(name, value)
+        }
         return when (command) {
             // Even percent-encoded dot segments normalize away in HTTP URLs. r2 also accepts raw command bodies.
             ".", ".." -> request.url(commandEndpoint).post(command.toRequestBody(COMMAND_TEXT))
@@ -267,7 +268,7 @@ class R2PipeHttp private constructor(
                     logger?.log(R2PipeLogLevel.INFO, "R2 HTTP server ready at $baseUrl")
                     return
                 }
-                if (attempt + 1 < maxRetries) Thread.sleep(intervalMs)
+                if (attempt + 1 < maxRetries && intervalMs > 0) Thread.sleep(intervalMs)
             }
             throw IllegalStateException(
                 buildStartupFailureMessage("R2 HTTP server did not become ready within ${maxRetries * intervalMs}ms")
@@ -346,16 +347,23 @@ class R2PipeHttp private constructor(
     companion object {
         private val COMMAND_TEXT = "text/plain; charset=utf-8".toMediaType()
         private const val HEX_DIGITS = "0123456789ABCDEF"
+        private const val GRACEFUL_SHUTDOWN_TIMEOUT_MS = 500L
         private const val STARTUP_DRAIN_TIMEOUT_MS = 500L
         private const val MAX_STARTUP_DIAGNOSTIC_CHARS = 4096
 
-        /** Accepts an HTTP(S) server URL with an optional path prefix, but no query or fragment. */
+        /**
+         * Connects to an existing radare2 HTTP(S) server.
+         *
+         * Accepts an optional path prefix and optional trailing `/cmd` or `/cmd/` suffix,
+         * but rejects queries and fragments.
+         */
         @JvmStatic
         @JvmOverloads
         fun connect(
             baseUrl: String,
             logger: R2PipeLogger? = null,
-            processKiller: ProcessKiller = ProcessKiller.DEFAULT
+            processKiller: ProcessKiller = ProcessKiller.DEFAULT,
+            options: R2PipeHttpOptions = R2PipeHttpOptions.DEFAULT
         ): R2PipeHttp {
             val url = baseUrl.toHttpUrl()
             require(url.encodedQuery == null && url.encodedFragment == null) {
@@ -364,22 +372,80 @@ class R2PipeHttp private constructor(
             return R2PipeHttp(
                 baseUrl = url,
                 process = null,
+                options = options,
                 logger = logger,
                 processKiller = processKiller
             )
         }
 
+        /**
+         * Spawns a local `radare2 -qc=H` HTTP server for [target].
+         *
+         * Pass `port = 0` to automatically select an available loopback port (inspectable via [serverUrl]).
+         */
         @JvmStatic
         @JvmOverloads
+        @Throws(IOException::class)
+        fun spawn(
+            target: String,
+            port: Int = 0,
+            flags: List<String> = emptyList(),
+            r2Path: String = R2Pipe.DEFAULT_R2_PATH,
+            workingDirectory: File? = null,
+            environment: Map<String, String> = emptyMap(),
+            logger: R2PipeLogger? = null,
+            processKiller: ProcessKiller = ProcessKiller.DEFAULT,
+            maxRetries: Int = 30,
+            intervalMs: Long = 200,
+            options: R2PipeHttpOptions = R2PipeHttpOptions.DEFAULT
+        ): R2PipeHttp {
+            require(target.isNotEmpty()) { "target must not be empty" }
+            requireNulFreeArgument("target", target)
+            require(r2Path.isNotBlank()) { "r2Path must not be blank" }
+            requireNulFreeArgument("r2Path", r2Path)
+            flags.forEach { requireNulFreeArgument("flag", it) }
+            require(port in 0..65535) { "HTTP port must be between 0 and 65535" }
+
+            val resolvedPort = if (port == 0) allocateLoopbackPort() else port
+            val command = buildList(flags.size + 5) {
+                add(r2Path)
+                add("-qc=H")
+                add("-e")
+                add("http.port=$resolvedPort")
+                addAll(flags)
+                add(target)
+            }
+            return spawn(
+                launchSpec = LaunchSpec(
+                    command = command,
+                    workingDirectory = workingDirectory,
+                    environment = environment
+                ),
+                port = resolvedPort,
+                logger = logger,
+                processKiller = processKiller,
+                maxRetries = maxRetries,
+                intervalMs = intervalMs,
+                options = options
+            )
+        }
+
+        @JvmStatic
+        @JvmOverloads
+        @Throws(IOException::class)
         fun spawn(
             launchSpec: LaunchSpec,
             port: Int,
             logger: R2PipeLogger? = null,
             processKiller: ProcessKiller = ProcessKiller.DEFAULT,
             maxRetries: Int = 30,
-            intervalMs: Long = 200
+            intervalMs: Long = 200,
+            options: R2PipeHttpOptions = R2PipeHttpOptions.DEFAULT
         ): R2PipeHttp {
+            require(launchSpec.command.isNotEmpty()) { "LaunchSpec command must not be empty" }
             require(port in 1..65535) { "HTTP port must be between 1 and 65535" }
+            require(maxRetries > 0) { "maxRetries must be positive" }
+            require(intervalMs >= 0) { "intervalMs must not be negative" }
             try {
                 ServerSocket().use { socket ->
                     socket.bind(InetSocketAddress("127.0.0.1", port))
@@ -389,12 +455,14 @@ class R2PipeHttp private constructor(
             }
             val builder = ProcessBuilder(launchSpec.command)
             launchSpec.workingDirectory?.let(builder::directory)
+            stripInheritedPipeEnvironment(builder.environment(), launchSpec.environment)
             builder.environment().putAll(launchSpec.environment)
             builder.redirectErrorStream(false)
             val process = builder.start()
             val client = R2PipeHttp(
                 baseUrl = "http://127.0.0.1:$port".toHttpUrl(),
                 process = process,
+                options = options,
                 logger = logger,
                 processKiller = processKiller
             )
@@ -422,6 +490,13 @@ class R2PipeHttp private constructor(
                     e.addSuppressed(cleanupError)
                 }
                 throw e
+            }
+        }
+
+        private fun allocateLoopbackPort(): Int {
+            return ServerSocket().use { socket ->
+                socket.bind(InetSocketAddress("127.0.0.1", 0))
+                socket.localPort
             }
         }
 

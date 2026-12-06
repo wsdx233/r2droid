@@ -94,7 +94,7 @@ class R2CommandConsoleTest {
 
     private fun checkCommandOutput(pipe: R2PipeSession) {
         // Machine queries stay parseable; their warnings must not appear in the next command.
-        assertEquals("[1]\n", pipe.cmdj("?e [1];?ee unrelated"))
+        assertEquals(1L, pipe.cmdj("?e [1];?ee unrelated").asArray()[0].asLong())
         assertEquals("[stderr]\n诊断\n", console.execute(pipe, "?ee 诊断").displayText())
         assertEquals("normal\n[stderr]\none\ntwo\n", console.execute(pipe, "?ee one;?e normal;?ee two").displayText())
         assertEquals("normal\n", console.execute(pipe, "?e normal").displayText())

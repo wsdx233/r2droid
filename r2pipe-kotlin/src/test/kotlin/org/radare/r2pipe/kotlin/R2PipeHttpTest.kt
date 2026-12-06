@@ -11,15 +11,16 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -38,6 +39,91 @@ class R2PipeHttpTest {
             assertFailsWith<IllegalArgumentException>(suffix) {
                 R2PipeHttp.connect("http://127.0.0.1/instance$suffix").close()
             }
+        }
+    }
+
+    @Test
+    fun connectAcceptsTrailingCmdSuffixWithoutDuplicatingIt() {
+        val capturedPaths = ConcurrentLinkedQueue<String>()
+        val baseUrl = startServer("/") { exchange ->
+            exchange.use {
+                capturedPaths.add(it.requestURI.rawPath)
+                val response = "ok".toByteArray()
+                it.sendResponseHeaders(200, response.size.toLong())
+                it.responseBody.use { out -> out.write(response) }
+            }
+        }
+
+        for (url in listOf("$baseUrl/cmd", "$baseUrl/cmd/", "$baseUrl/instance/cmd", "$baseUrl/instance/cmd/")) {
+            R2PipeHttp.connect(url).use { client ->
+                assertEquals("ok", client.cmd("ij"))
+            }
+        }
+        assertEquals(
+            listOf("/cmd/ij", "/cmd/ij", "/instance/cmd/ij", "/instance/cmd/ij"),
+            capturedPaths.toList()
+        )
+    }
+
+    @Test
+    fun sessionOpenAutoDetectsHttpUrl() {
+        val baseUrl = startServer { exchange ->
+            exchange.use {
+                val bytes = """{"ok":true}""".toByteArray()
+                it.sendResponseHeaders(200, bytes.size.toLong())
+                it.responseBody.use { out -> out.write(bytes) }
+            }
+        }
+        R2PipeSession.open(baseUrl).use { session ->
+            assertIs<R2PipeHttp>(session)
+            assertTrue(session.cmdj("ij").asObject()["ok"]!!.asBoolean())
+        }
+    }
+
+    @Test
+    fun optionsApplyCustomHeadersAndValidateInputs() {
+        assertFailsWith<IllegalArgumentException> { R2PipeHttpOptions(connectTimeoutMs = 0) }
+        assertFailsWith<IllegalArgumentException> { R2PipeHttpOptions(readTimeoutMs = -1) }
+        assertFailsWith<IllegalArgumentException> { R2PipeHttpOptions(headers = mapOf(" " to "x")) }
+        assertFailsWith<IllegalArgumentException> { R2PipeHttpOptions(headers = mapOf("X-Test" to "a\nb")) }
+
+        val capturedAuth = AtomicReference<String?>()
+        val baseUrl = startServer { exchange ->
+            exchange.use {
+                capturedAuth.set(it.requestHeaders.getFirst("Authorization"))
+                val response = "ok".toByteArray()
+                it.sendResponseHeaders(200, response.size.toLong())
+                it.responseBody.use { out -> out.write(response) }
+            }
+        }
+
+        val options = R2PipeHttpOptions(
+            connectTimeoutMs = 2_000,
+            readTimeoutMs = 10_000,
+            headers = mapOf("Authorization" to "Bearer secret-token")
+        )
+        R2PipeHttp.connect(baseUrl, options = options).use { client ->
+            assertEquals("ok", client.cmd("?V"))
+        }
+        assertEquals("Bearer secret-token", capturedAuth.get())
+    }
+
+    @Test
+    fun cmdjParsesJsonAndRejectsInvalidJsonWithoutClosingSession() {
+        val baseUrl = startServer { exchange ->
+            exchange.use {
+                val body = if (it.requestURI.path == "/cmd/ij") """{"core":{"size":64}}""" else "not-json"
+                val bytes = body.toByteArray()
+                it.sendResponseHeaders(200, bytes.size.toLong())
+                it.responseBody.use { out -> out.write(bytes) }
+            }
+        }
+
+        R2PipeHttp.connect(baseUrl).use { client ->
+            assertEquals(64L, client.cmdj("ij").asObject()["core"]!!.asObject()["size"]!!.asLong())
+            assertEquals("""{"core":{"size":64}}""", client.cmdj("ij") { it })
+            assertFailsWith<R2PipeJsonException> { client.cmdj("?V") }
+            assertEquals(64L, client.cmdj("ij").asObject()["core"]!!.asObject()["size"]!!.asLong())
         }
     }
 
@@ -136,6 +222,23 @@ class R2PipeHttpTest {
     }
 
     @Test
+    fun spawnValidatesTargetAndParametersBeforeLaunching() {
+        assertFailsWith<IllegalArgumentException> { R2PipeHttp.spawn("") }
+        assertFailsWith<IllegalArgumentException> { R2PipeHttp.spawn("malloc://16", port = -1) }
+        assertFailsWith<IllegalArgumentException> { R2PipeHttp.spawn("malloc://16", port = 70000) }
+        assertFailsWith<IllegalArgumentException> { R2PipeHttp.spawn("malloc://16", r2Path = " ") }
+        assertFailsWith<IllegalArgumentException> {
+            R2PipeHttp.spawn(LaunchSpec(emptyList()), port = 9090)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            R2PipeHttp.spawn(LaunchSpec(listOf("r2")), port = 9090, maxRetries = 0)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            R2PipeHttp.spawn(LaunchSpec(listOf("r2")), port = 9090, intervalMs = -1)
+        }
+    }
+
+    @Test
     fun occupiedPortCannotBeMistakenForSpawnedServer() {
         val requests = AtomicInteger()
         val baseUrl = startServer { exchange ->
@@ -217,7 +320,7 @@ class R2PipeHttpTest {
             val result = workers.submit(Callable { runCatching { client.cmd("blocked") } })
             assertTrue(arrived.await(2, TimeUnit.SECONDS))
             workers.submit { client.close() }.get(2, TimeUnit.SECONDS)
-            assertNotNull(result.get(2, TimeUnit.SECONDS).exceptionOrNull())
+            assertIs<R2PipeException>(result.get(2, TimeUnit.SECONDS).exceptionOrNull())
             assertFailsWith<IllegalStateException> { client.cmd("ij") }
             client.close()
         } finally {
@@ -237,7 +340,7 @@ class R2PipeHttpTest {
             val result = workers.submit(Callable { runCatching { client.cmd("blocked") } })
             assertTrue(arrived.await(2, TimeUnit.SECONDS))
             workers.submit { client.forceClose() }.get(2, TimeUnit.SECONDS)
-            assertNotNull(result.get(2, TimeUnit.SECONDS).exceptionOrNull())
+            assertIs<R2PipeException>(result.get(2, TimeUnit.SECONDS).exceptionOrNull())
             assertFalse(client.isRunning())
         } finally {
             release.countDown()
@@ -298,7 +401,7 @@ class R2PipeHttpTest {
             }
         }
         R2PipeHttp.connect(baseUrl).use { client ->
-            assertFailsWith<RuntimeException> { client.cmd("af") }
+            assertFailsWith<R2PipeException> { client.cmd("af") }
             assertEquals(1, executions.get())
             assertEquals("ok", client.cmd("ij"))
         }
@@ -319,7 +422,7 @@ class R2PipeHttpTest {
         }
 
         R2PipeHttp.connect(baseUrl).use { client ->
-            val failure = assertFailsWith<RuntimeException> { client.cmd("s+1") }
+            val failure = assertFailsWith<R2PipeException> { client.cmd("s+1") }
             assertContains(failure.message.orEmpty(), "HTTP 503")
             assertEquals(1, requests.get())
             assertEquals("", client.cmd("s"))
@@ -344,7 +447,7 @@ class R2PipeHttpTest {
         }
 
         R2PipeHttp.connect(baseUrl).use { client ->
-            val failure = assertFailsWith<RuntimeException> { client.cmdStream("ij").use { it.read() } }
+            val failure = assertFailsWith<R2PipeException> { client.cmdStream("ij").use { it.read() } }
             assertContains(failure.message.orEmpty(), "HTTP 307")
             assertEquals(listOf("/cmd/ij"), paths.toList())
         }

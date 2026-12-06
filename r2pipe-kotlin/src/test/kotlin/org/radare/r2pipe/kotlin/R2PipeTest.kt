@@ -3,11 +3,15 @@ package org.radare.r2pipe.kotlin
 import java.io.EOFException
 import java.io.File
 import java.io.IOException
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -68,6 +72,15 @@ class R2PipeTest {
     }
 
     @Test
+    fun targetOpenValidatesArgumentsBeforeLaunching() {
+        assertFailsWith<IllegalArgumentException> { R2Pipe.open("") }
+        assertFailsWith<IllegalArgumentException> { R2Pipe.open("bin\u0000name") }
+        assertFailsWith<IllegalArgumentException> { R2Pipe.open("malloc://16", r2Path = "  ") }
+        assertFailsWith<IllegalArgumentException> { R2Pipe.open("malloc://16", flags = listOf("-e", "a\u0000b")) }
+        assertFailsWith<IllegalArgumentException> { R2Pipe.open(LaunchSpec(emptyList())) }
+    }
+
+    @Test
     fun activeStreamRejectsCommandsWithoutInvalidatingItsResponse() = withPeer { pipe, _ ->
         pipe.cmdStream("response").use { stream ->
             assertEquals('r'.code, stream.read())
@@ -106,8 +119,8 @@ class R2PipeTest {
     }
 
     @Test
-    fun truncatedCommandFailsAndCloseStillReleasesItsProcess() = withPeer { pipe, process ->
-        val error = assertFailsWith<RuntimeException> { pipe.cmd("truncated") }
+    fun truncatedCommandFailsWithR2PipeExceptionAndCloseReleasesProcess() = withPeer { pipe, process ->
+        val error = assertFailsWith<R2PipeException> { pipe.cmd("truncated") }
         assertIs<EOFException>(error.cause)
 
         pipe.close()
@@ -130,6 +143,25 @@ class R2PipeTest {
     }
 
     @Test
+    fun gracefulCloseAndQuitExitCleanlyWithoutCallingTerminate() {
+        val terminated = AtomicBoolean(false)
+        val killer = object : ProcessKiller {
+            override fun terminate(process: Process, force: Boolean) {
+                terminated.set(true)
+                ProcessKiller.DEFAULT.terminate(process, force)
+            }
+        }
+        withPeer(processKiller = killer) { pipe, process ->
+            assertEquals("response中文", pipe.cmd("response"))
+            pipe.quit()
+
+            assertFalse(pipe.isRunning())
+            assertFalse(process.isAlive)
+            assertFalse(terminated.get(), "Graceful quit should let the peer exit before calling terminate()")
+        }
+    }
+
+    @Test
     fun forceCloseCanEscalateAfterGracefulClose() {
         val deferredTermination = object : ProcessKiller {
             override fun terminate(process: Process, force: Boolean) {
@@ -149,8 +181,37 @@ class R2PipeTest {
     }
 
     @Test
-    fun jsonCommandWithArgumentsUsesTheRequestedAddress() = withPeer { pipe, _ ->
-        assertEquals("[{\"addr\":4096}]", pipe.cmdj("pdj 1 @ 0x1000"))
+    fun jsonCommandParsesResponseAndSupportsCustomParser() = withPeer { pipe, _ ->
+        val parsed = pipe.cmdj("pdj 1 @ 0x1000").asArray()
+        assertEquals(1, parsed.size)
+        assertEquals(4096L, parsed[0].asObject()["addr"]!!.asLong())
+
+        val raw = pipe.cmdj("pdj 1 @ 0x1000") { text -> text.trim() }
+        assertEquals("""[{"addr":4096}]""", raw)
+
+        assertFailsWith<R2PipeJsonException> { pipe.cmdj("response") }
+        // JSON decode errors do not invalidate a healthy transport session.
+        assertEquals("response中文", pipe.cmd("response"))
+    }
+
+    @Test
+    fun multilineCommandsAreNormalizedToSingleFrame() = withPeer { pipe, _ ->
+        assertEquals("first;second;third;fourth", pipe.cmd("first\nsecond\r\nthird\rfourth"))
+        assertEquals("response中文", pipe.cmd("response"))
+    }
+
+    @Test
+    fun largeResponsesGrowBufferAndKeepSessionHealthy() = withPeer { pipe, _ ->
+        val large = pipe.cmd("large")
+        assertEquals(600_000, large.length)
+        assertTrue(large.startsWith("A".repeat(128)))
+        assertTrue(large.endsWith("Z"))
+        assertEquals("response中文", pipe.cmd("response"))
+    }
+
+    @Test
+    fun spawnedProcessStripsInheritedPipeEnvUnlessExplicitlySet() = withPeer { pipe, _ ->
+        assertEquals("unset", pipe.cmd("env-r2pipe"))
     }
 
     @Test
@@ -174,13 +235,124 @@ class R2PipeTest {
                 val error = assertFailsWith<java.util.concurrent.ExecutionException> {
                     command.get(5, TimeUnit.SECONDS)
                 }
-                assertIs<RuntimeException>(error.cause)
+                assertIs<R2PipeException>(error.cause)
                 process.onExit().get(5, TimeUnit.SECONDS)
                 assertFalse(process.isAlive)
             } finally {
                 process.destroyForcibly()
                 workers.shutdownNow()
             }
+        }
+    }
+
+    @Test
+    fun inheritedPipeUsesSingleWritePerCommandWithoutStartupMarker() {
+        val childToHostIn = PipedInputStream(4096)
+        val childToHostOut = PipedOutputStream(childToHostIn)
+        val hostToChildIn = PipedInputStream(4096)
+        val hostToChildOut = PipedOutputStream(hostToChildIn)
+
+        val received = mutableListOf<String>()
+        val host = Executors.newSingleThreadExecutor()
+        val hostTask = host.submit {
+            val buf = ByteArray(1024)
+            repeat(3) {
+                val n = childToHostIn.read(buf)
+                val cmd = String(buf, 0, n, StandardCharsets.UTF_8)
+                received += cmd
+                val reply = when (cmd) {
+                    "ij" -> """{"core":{"size":128}}"""
+                    "\n" -> ""
+                    else -> "echo:$cmd"
+                }
+                hostToChildOut.write(reply.toByteArray(StandardCharsets.UTF_8))
+                hostToChildOut.write(0)
+                hostToChildOut.flush()
+            }
+        }
+
+        try {
+            R2Pipe.openStreams(hostToChildIn, childToHostOut, inherited = true).use { pipe ->
+                assertEquals(128L, pipe.cmdj("ij").asObject()["core"]!!.asObject()["size"]!!.asLong())
+                assertEquals("echo:a;b", pipe.cmd("a\nb"))
+                assertEquals("", pipe.cmd(""))
+            }
+            hostTask.get(5, TimeUnit.SECONDS)
+            assertEquals(listOf("ij", "a;b", "\n"), received)
+        } finally {
+            host.shutdownNow()
+            runCatching { childToHostIn.close() }
+            runCatching { hostToChildOut.close() }
+        }
+    }
+
+    @Test
+    fun openInheritedRejectsMissingOrInvalidEnvironmentVariables() {
+        assertFailsWith<IOException> {
+            R2Pipe.openInherited(environment = emptyMap())
+        }
+        assertFailsWith<IOException> {
+            R2Pipe.openInherited(environment = mapOf("R2PIPE_IN" to "0", "R2PIPE_OUT" to "4"))
+        }
+        assertFailsWith<IOException> {
+            R2Pipe.openInherited(environment = mapOf("R2PIPE_IN" to "abc", "R2PIPE_OUT" to "4"))
+        }
+        assertFailsWith<IOException> {
+            R2PipeSession.open("")
+        }
+        assertFailsWith<IOException> {
+            R2PipeSession.open("#!pipe")
+        }
+    }
+
+    @Test
+    fun openInheritedWorksWithPosixFileDescriptors() {
+        if (System.getProperty("os.name").startsWith("Windows")) return
+        val tmpDir = Files.createTempDirectory("r2pipe-inherited")
+        val r2ToChild = tmpDir.resolve("r2_to_child.fifo").toFile()
+        val childToR2 = tmpDir.resolve("child_to_r2.fifo").toFile()
+        assertEquals(0, ProcessBuilder("mkfifo", r2ToChild.absolutePath, childToR2.absolutePath).start().waitFor())
+
+        val javaExe = File(System.getProperty("java.home"), "bin/java").absolutePath
+        val classpath = listOf(InheritedFdProbe::class.java, R2Pipe::class.java, Unit::class.java)
+            .map { File(it.protectionDomain.codeSource.location.toURI()).absolutePath }
+            .distinct()
+            .joinToString(File.pathSeparator)
+
+        // Open both FIFOs in read-write mode in shell so child inherits fds 3 (read) and 4 (write) without open() deadlock.
+        val script = """
+            exec 3<>"${r2ToChild.absolutePath}"
+            exec 4<>"${childToR2.absolutePath}"
+            export R2PIPE_IN=3
+            export R2PIPE_OUT=4
+            exec "$javaExe" -cp "$classpath" ${InheritedFdProbe::class.java.name}
+        """.trimIndent()
+        val child = ProcessBuilder("/bin/sh", "-c", script).start()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val hostDone = executor.submit {
+                java.io.FileInputStream(childToR2).use { fromChild ->
+                    java.io.FileOutputStream(r2ToChild).use { toChild ->
+                        val buf = ByteArray(1024)
+                        val count = fromChild.read(buf)
+                        val cmd = String(buf, 0, count, StandardCharsets.UTF_8)
+                        assertEquals("ij", cmd)
+                        toChild.write("""{"core":{"file":"inherited-ok"}}""".toByteArray(StandardCharsets.UTF_8))
+                        toChild.write(0)
+                        toChild.flush()
+                    }
+                }
+            }
+            hostDone.get(5, TimeUnit.SECONDS)
+            assertTrue(child.waitFor(5, TimeUnit.SECONDS), "Child process did not exit")
+            val output = child.inputStream.bufferedReader(StandardCharsets.UTF_8).readText().trim()
+            val err = child.errorStream.bufferedReader(StandardCharsets.UTF_8).readText().trim()
+            assertEquals(0, child.exitValue(), "Child stderr: $err")
+            assertEquals("inherited-ok", output)
+        } finally {
+            child.destroyForcibly()
+            executor.shutdownNow()
+            tmpDir.toFile().deleteRecursively()
         }
     }
 
@@ -215,6 +387,16 @@ class R2PipeTest {
     }
 }
 
+internal object InheritedFdProbe {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        R2PipeSession.open().use { pipe ->
+            val file = pipe.cmdj("ij").asObject()["core"]!!.asObject()["file"]!!.asString()
+            println(file)
+        }
+    }
+}
+
 internal object StdioProtocolPeer {
     @JvmStatic
     fun main(args: Array<String>) {
@@ -239,9 +421,15 @@ internal object StdioProtocolPeer {
         System.out.flush()
         while (true) {
             when (val command = input.readLine() ?: return) {
+                "q" -> return
                 "pid" -> respond(ProcessHandle.current().pid().toString())
                 "response" -> respond("response中文")
-                "pdj 1 @ 0x1000" -> respond("[{\"addr\":4096}]")
+                "pdj 1 @ 0x1000" -> respond("""[{"addr":4096}]""")
+                "large" -> respond("A".repeat(599_999) + "Z")
+                "env-r2pipe" -> {
+                    val v = System.getenv("R2PIPE_IN") ?: System.getenv("R2PIPE_OUT") ?: "unset"
+                    respond(v)
+                }
                 "slow" -> {
                     System.out.write("OLD-".toByteArray())
                     System.out.flush()

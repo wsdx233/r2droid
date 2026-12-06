@@ -48,7 +48,7 @@ internal class StdioFrameSource(private val input: InputStream) : Closeable {
     }
 
     companion object {
-        const val BUFFER_SIZE = 256 * 1024
+        const val BUFFER_SIZE = 64 * 1024
     }
 }
 

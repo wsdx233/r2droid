@@ -1,188 +1,143 @@
-# r2pipe-kotlin
+# r2pipe for Kotlin
 
-A small Kotlin/JVM implementation of the `r2pipe` protocol extracted from R2Droid.
+Kotlin/JVM implementation of the `r2pipe` protocol for [radare2](https://github.com/radareorg/radare2).
 
-It provides two backends:
+## Features
 
-- `R2Pipe` for stdio / `r2 -q0`
-- `R2PipeHttp` for HTTP / `r2 -qc=H`
-
-This module is intentionally JVM-only and does not depend on Android APIs.
-The HTTP backend uses OkHttp 5.3.2, included transitively by Gradle. Stdio
-commands do not invoke it, though the Gradle module still declares the dependency.
-
-## Status
-
-Current scope:
-
-- blocking command execution
-- `cmd()` / `cmdj()` / `cmdStream()`
-- stdio backend
-- HTTP backend
-- pluggable logging
-- pluggable process interrupt / termination strategy
+- **Stdio spawn (`R2Pipe.open`)**: spawns `radare2 -q0` and communicates over NUL-delimited pipes
+- **Inherited `#!pipe` (`R2Pipe.openInherited` / `R2PipeSession.open()`)**: attaches to a host radare2 session via `R2PIPE_IN`/`R2PIPE_OUT` (POSIX) or `R2PIPE_PATH` (Windows named pipe)
+- **HTTP (`R2PipeHttp.connect` / `R2PipeHttp.spawn`)**: talks to a remote or spawned `radare2 -qc=H` HTTP(S) server
+- **Built-in JSON (`cmdj` / `R2Json`)**: zero-dependency RFC 8259 parser that preserves exact 64-bit unsigned integer text, plus `cmdj(command) { ... }` to plug in any JSON library (`kotlinx.serialization`, Jackson, Gson, `org.json`, etc.)
+- **Streaming responses (`cmdStream`)**: incremental `InputStream` access for large outputs
+- **JVM & Android compatible**: pure JVM library (JDK 17 toolchain) with no Android SDK dependency, using OkHttp internally so HTTP cancellation and TLS work uniformly on desktop JVM and Android (API 24+)
+- **Java interoperability**: annotated with `@JvmStatic`, `@JvmOverloads`, `@JvmField`, and `@Throws`
+- **Pluggable hooks**: `LaunchSpec`, `ProcessKiller`, `R2PipeLogger`, and `R2PipeHttpOptions`
 
 Not included yet:
 
-- async API
-- JSON binding to a specific library
-- JNI / `r_core_cmd_str()` backend
+- async / coroutine API (blocking calls can be wrapped on `Dispatchers.IO`)
+- JNI / in-process `r_core_cmd_str()` backend
 - RAP / TCP backends
 
-`cmdj(command)` sends the supplied command unchanged and returns its raw response
-as a `String`. Pass the complete JSON-producing r2 command, including `j` in the
-command name (for example, `cmdj("pdj 10 @ 0x1000")`). It does not add `j` to a
-command or parse/validate JSON; callers can use their preferred JSON library.
+## Quick start
+
+```kotlin
+import org.radare.r2pipe.kotlin.R2PipeSession
+
+fun main() {
+    R2PipeSession.open("malloc://512", flags = listOf("-N")).use { r2 ->
+        r2.cmd("wx 41424344")
+        println(r2.cmd("p8 4 @ 0").trim())
+
+        val info = r2.cmdj("ij").asObject()
+        val size = info["core"]?.asObject()?.get("size")?.asULong()
+        println("Size: $size")
+    }
+}
+```
+
+### Target auto-detection (`R2PipeSession.open`)
+
+| Target | Transport |
+| --- | --- |
+| `""` or `"#!pipe"` | Attach to the current `#!pipe` host via `R2PIPE_IN`/`R2PIPE_OUT` (or `R2PIPE_PATH` on Windows) |
+| `http://host:port` or `https://host:port` | Connect to an existing radare2 HTTP(S) server (`/cmd` and `/cmd/` suffixes accepted) |
+| Any file path, IO URI (e.g. `malloc://512`), or `"-"` | Spawn `radare2 -q0` |
 
 ## Build and test
 
-From this directory, with JDK 17 on your path, run `./gradlew build` (Windows:
-`gradlew.bat build`). This builds the JAR in `build/libs/` and runs the tests.
-The wrapper and settings are self-contained: no Android SDK, R2Droid checkout,
-system Gradle, or radare2 installation is needed for the build or unit tests.
-Running the examples does require radare2. Inside R2Droid the module is still
-available as `:r2pipe-kotlin`.
+With JDK 17 available:
 
-Import the Kotlin binding from `org.radare.r2pipe.kotlin`. If migrating from an
-earlier R2Droid version, update the Kotlin binding imports; `org.radare.r2pipe.R2Pipe`
-is the **Java** binding and can now be used on the same classpath.
+```sh
+./gradlew check          # builds JAR, compiles examples, runs unit tests (no radare2 required)
+```
+
+Or using `make`:
+
+```sh
+make build               # build library JAR and compile examples
+make test                # run full Gradle check
+make integration         # run integration tests against a real local radare2 binary
+make clean
+```
+
+To point integration tests at a custom radare2 binary:
+
+```sh
+R2=/path/to/radare2 make integration
+```
 
 ## Core types
 
-- `LaunchSpec`
-- `R2PipeSession`
-- `R2Pipe`
-- `R2PipeHttp`
-- `R2PipeLogger`
-- `ProcessKiller`
+- `R2PipeSession` — common `AutoCloseable` interface (`cmd`, `cmdj`, `cmdStream`, `interrupt`, `isRunning`, `quit`, `close`, `forceClose`) and `open(...)` auto-detect factory
+- `R2Pipe` — stdio (`-q0`) and inherited `#!pipe` transport
+- `R2PipeHttp` — HTTP(S) client and spawned `-qc=H` server manager
+- `R2PipeHttpOptions` — HTTP connect/read timeouts and custom request headers
+- `R2Json` / `R2JsonValue` — RFC 8259 JSON AST returned by `cmdj(command)`
+- `R2PipeException` / `R2PipeJsonException` — unchecked transport and JSON decoding exceptions
+- `LaunchSpec` — explicit command vector, working directory, and environment overrides (useful for wrappers such as `proot`, `ssh`, or custom launchers)
+- `ProcessKiller` — pluggable interrupt and termination strategy
+- `R2PipeLogger` — pluggable diagnostic logger
 
-## Example: stdio
+Import from `org.radare.r2pipe.kotlin` (distinct from the Java binding's `org.radare.r2pipe.R2Pipe`, so both can coexist on the same classpath).
+
+## JSON support
+
+`cmdj(command)` executes the complete JSON-producing command unchanged (include the `j` suffix, e.g. `cmdj("pdj 10 @ 0x1000")`) and parses the result into an `R2JsonValue`:
 
 ```kotlin
-import org.radare.r2pipe.kotlin.LaunchSpec
-import org.radare.r2pipe.kotlin.R2Pipe
-import java.io.File
-
-fun main() {
-    val spec = LaunchSpec(
-        command = listOf("radare2", "-q0", "/bin/ls"),
-        workingDirectory = File(".")
-    )
-
-    R2Pipe.open(spec).use { r2 ->
-        println(r2.cmd("ij"))
-        println(r2.cmd("pd 10"))
-    }
-}
+val instructions = r2.cmdj("pdj 4 @ 0").asArray()
+val firstAddr: ULong = instructions[0].asObject()["offset"]!!.asULong()
 ```
 
-### Stdio command and stream lifecycle
-
-After spawning, `R2Pipe.open(spec)` waits up to 30 seconds for the initial NUL
-from `r2 -q0`. Use `R2Pipe.open(spec, startupTimeoutMs = 60_000)` for slower
-startup. A missing marker raises an `IOException` and the owned process is
-terminated. This deadline does not apply to commands or response reads.
-
-`R2Pipe` serializes blocking commands. A response stream owns the session until
-its NUL terminator has been consumed; another `cmd()` or `cmdStream()` call is
-rejected while that stream is active.
-
-- Read each response stream until EOF before closing it. JSON parsers must also
-  consume document EOF, not stop immediately after the final object or array.
-- Closing a stream before its terminator invalidates the session and requests
-  forcible termination. When r2 is the direct child and the only stdout writer,
-  this unblocks `read()` with an `IOException`. For wrappers, see [Process control](#process-control).
-  Open a new session rather than reusing it.
-- EOF before the response terminator is an error, not a successful partial result.
-  I/O failures invalidate the session and release its process and streams.
-- `close()` and `forceClose()` are safe to repeat. `forceClose()` can still
-  terminate a process that has not exited after a graceful `close()`.
-- LF, CRLF, and CR in commands are normalized to `;` so a multiline command is
-  sent as one request and produces one response frame. Embedded NUL is rejected
-  without invalidating an otherwise healthy session.
-
-`r2 -q0` uses NUL as the response terminator, so **output must not contain NUL**.
-`cmdStream()` streams the same frames as `cmd()`; it is not a raw binary channel.
-To read arbitrary bytes, use `r2.cmd("p8 3 @ 0").trim()` (hex text, e.g. `410042`
-for bytes `41 00 42`) instead of `pr 3 @ 0`. A payload NUL looks like a successful
-end of frame; the next command may receive the previous reply's tail. If this
-happens, close the session and open a new one before sending more commands.
-
-## Example: HTTP
+To use another JSON library (such as `kotlinx.serialization`, Jackson, Gson, or `org.json`), pass a parser lambda:
 
 ```kotlin
-import org.radare.r2pipe.kotlin.LaunchSpec
+val rawObject = r2.cmdj("ij") { text -> Json.decodeFromString<BinInfo>(text) }
+```
+
+## Stdio & `#!pipe` lifecycle
+
+- After spawning `radare2 -q0`, `R2Pipe.open(...)` waits up to 30 seconds by default (`startupTimeoutMs`) for the initial NUL ready marker. Startup failures terminate the child and include exit code, stderr, and pre-ready stdout diagnostics.
+- Spawned subprocesses strip inherited `R2PIPE_IN`, `R2PIPE_OUT`, and `R2PIPE_PATH` variables unless explicitly passed in `environment`.
+- `R2Pipe` serializes blocking commands. A `cmdStream()` response owns the session until its NUL terminator is consumed; concurrent `cmd()` / `cmdStream()` calls are rejected until then.
+- Read each response stream to EOF before closing it. Closing a stream before its NUL terminator invalidates the session and forcibly terminates a spawned process.
+- `close()` / `quit()` gracefully sends `q\n` and closes `stdin`, waits briefly for clean exit, and falls back to `ProcessKiller.terminate(process, force = false)` if the process is still alive. `forceClose()` terminates immediately and can escalate after a graceful `close()`.
+- Closing an inherited `#!pipe` session releases only the local stream handles and does not stop the host radare2 process.
+- LF, CRLF, and CR inside commands are normalized to `;` so each call sends one frame. Embedded NUL bytes are rejected before dispatch without invalidating the session.
+- Because `r2 -q0` uses NUL as the frame terminator, **output must not contain NUL bytes**. Use `p8` (hex text) rather than raw `pr` when reading arbitrary binary data.
+
+## HTTP lifecycle
+
+```kotlin
 import org.radare.r2pipe.kotlin.R2PipeHttp
-import java.io.File
+import org.radare.r2pipe.kotlin.R2PipeHttpOptions
 
-fun main() {
-    val spec = LaunchSpec(
-        command = listOf("radare2", "-qc=H", "-e", "http.port=9090", "/bin/ls"),
-        workingDirectory = File(".")
+R2PipeHttp.connect(
+    baseUrl = "http://127.0.0.1:9090",
+    options = R2PipeHttpOptions(
+        connectTimeoutMs = 5_000,
+        readTimeoutMs = 60_000,
+        headers = mapOf("Authorization" to "Bearer token")
     )
-
-    R2PipeHttp.spawn(spec, port = 9090).use { r2 ->
-        println(r2.cmd("ij"))
-    }
+).use { r2 ->
+    println(r2.cmd("?V"))
 }
 ```
 
-### HTTP lifecycle
+- `connect(url)` accepts an HTTP(S) URL with an optional path prefix and optional `/cmd` or `/cmd/` suffix; query strings and fragments (even empty `?` or `#`) are rejected with `IllegalArgumentException`. Closing a connected client does not send `q` or stop the remote server.
+- `spawn(target, port = 0, ...)` starts `radare2 -qc=H` on the requested port (or an available loopback port when `port == 0`, readable via `serverUrl`). Startup checks that the port is free, the process stays alive, and `/cmd/?V` responds with a radare2 version. Closing a spawned client sends `q`, waits briefly for clean exit, and terminates the process if still running.
+- `close()` and `forceClose()` cancel in-flight requests and close active `cmdStream()` responses immediately. Closing a single `cmdStream()` early cancels only that request, leaving the HTTP session usable.
+- Each command sends at most one request: redirects and non-200 responses (including `503` with `Retry-After: 0`) fail immediately without retrying or replaying side-effecting commands.
+- Commands are UTF-8 percent-encoded as a single URL path segment. The exact commands `.` and `..` are sent via `POST /cmd/` to avoid HTTP URL dot-segment normalization. Embedded NUL bytes are rejected before dispatch.
 
-`connect(url)` accepts an HTTP(S) URL with an optional path prefix: a base of
-`https://host/instance/` sends commands to `/instance/cmd/`. A query or fragment
-(even an empty `?` or `#`) raises `IllegalArgumentException` at `connect()`,
-before any request. Closing this client does not send `q` or stop the remote process.
-
-`spawn(spec, port)` owns its process; the port must be free before launch.
-Startup requires the process to remain alive and the
-selected port to answer `/cmd/?V` with a radare2 version. Failed startup
-terminates the launched process. Closing a spawned client requests shutdown
-and terminates that process.
-
-`close()` and `forceClose()` cancel in-flight commands and close outstanding
-response streams, including reads blocked waiting for headers or body data.
-Once closed, the client rejects new commands. Close a `cmdStream()` response
-when finished; reaching EOF also releases it. Closing one response early
-cancels only that request, not the HTTP session. Each `cmd()` or `cmdStream()`
-sends at most one request: redirects and non-200 responses (including `503`
-with `Retry-After: 0`) are reported as errors, not followed or retried. If a
-reply is lost, the command may already have run. Connection timeout is 5 seconds;
-read timeout is 10 minutes.
-
-Normally commands are UTF-8 percent-encoded as URL path data, including reserved
-characters such as `?`, `#`, `%`, `/`, and line breaks. The exact commands `.`
-and `..` are sent as UTF-8 request bodies to `POST /cmd/` instead: HTTP URLs
-normalize dot segments. A server that refuses the POST returns an error; the
-command is not reissued as a GET. As with stdio, an embedded NUL is rejected
-before dispatch without closing the session.
-
-## Logging
+## Process control & logging
 
 ```kotlin
 val logger = R2PipeLogger { level, message ->
     println("[$level] $message")
 }
-```
 
-## Process control
-
-The default `ProcessKiller` terminates only the process created by `LaunchSpec`.
-Start r2 directly, or make the last line of a POSIX wrapper replace the shell:
-
-```sh
-exec radare2 -q0 "$@"
-```
-
-If the wrapper must stay alive, supply a `ProcessKiller` that terminates the
-wrapper **and** the owned descendants holding its pipes. Killing just the
-wrapper can leave r2 running after a startup timeout or a forced close, with
-another thread still blocked in `read()` until the last writer closes stdout.
-
-`ProcessKiller` lets platform code define how interrupt / terminate works.
-This is useful on Android, where sending `SIGINT` to the spawned process tree may require custom shell logic.
-
-```kotlin
 val processKiller = object : ProcessKiller {
     override fun interrupt(process: Process) {
         process.destroy()
@@ -190,16 +145,10 @@ val processKiller = object : ProcessKiller {
 }
 ```
 
-## Relationship with R2Droid
-
-R2Droid uses this module as the transport core and keeps Android-specific behavior in:
-
-- `app/src/main/java/top/wsdx233/r2droid/util/AndroidR2PipeSupport.kt`
-- `app/src/main/java/top/wsdx233/r2droid/util/R2PipeManager.kt`
+The default `ProcessKiller` terminates only the direct process started by `LaunchSpec`. Start `radare2` directly or `exec` it from any POSIX wrapper script; if a wrapper must remain alive, provide a custom `ProcessKiller` that terminates owned descendant processes as well.
 
 ## Examples
 
-See:
-
-- `examples/StdioExample.kt`
-- `examples/HttpExample.kt`
+- [examples/StdioExample.kt](examples/StdioExample.kt)
+- [examples/HttpExample.kt](examples/HttpExample.kt)
+- [examples/InheritedPipeExample.kt](examples/InheritedPipeExample.kt)
