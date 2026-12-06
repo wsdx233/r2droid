@@ -53,7 +53,7 @@
 
 ## 📦 Build Instructions
 
-1. Clone the repository.
+1. Clone with `git clone --recurse-submodules=vendor/radare2-r2pipe https://github.com/wsdx233/r2droid.git`. For an existing checkout, run `git submodule update --init --recursive -- vendor/radare2-r2pipe` after switching revisions.
 2. Open with Android Studio (Ladybug or newer recommended).
 3. The Gradle daemon uses JDK 21; the project compiles Kotlin/Java with a JDK 17 toolchain.
 4. Run on **Android 7.0+ (API 24), ARM64**. Both APKs ship ARM64 native components.

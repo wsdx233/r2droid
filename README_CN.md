@@ -53,7 +53,7 @@
 
 ## 📦 构建说明
 
-1. 克隆仓库。
+1. 执行 `git clone --recurse-submodules=vendor/radare2-r2pipe https://github.com/wsdx233/r2droid.git`。已有工作区切换版本后，执行 `git submodule update --init --recursive -- vendor/radare2-r2pipe`。
 2. 使用 Android Studio（建议 Ladybug 或更新版本）打开。
 3. Gradle 守护进程使用 JDK 21，项目使用 JDK 17 工具链编译 Kotlin/Java。
 4. 运行设备需要 **Android 7.0+（API 24）、ARM64**；两个 APK 均含 ARM64 原生组件。

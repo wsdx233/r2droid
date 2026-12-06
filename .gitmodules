@@ -1,0 +1,4 @@
+[submodule "vendor/radare2-r2pipe"]
+	path = vendor/radare2-r2pipe
+	url = https://github.com/wsdx233/radare2-r2pipe.git
+	branch = kotlin

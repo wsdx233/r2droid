@@ -29,6 +29,10 @@ jobs:
           fetch-depth: 0
           ref: ${{ inputs.source_tag && format('refs/tags/{0}', inputs.source_tag) || '' }}
 
+      - name: Check out Kotlin r2pipe
+        if: ${{ hashFiles('.gitmodules') != '' }}
+        run: git submodule update --init --recursive -- vendor/radare2-r2pipe
+
       - name: Set up JDK 21
         uses: actions/setup-java@v5
         with:
