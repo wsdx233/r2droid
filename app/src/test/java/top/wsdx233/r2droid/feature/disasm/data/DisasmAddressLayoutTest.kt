@@ -3,11 +3,13 @@ package top.wsdx233.r2droid.feature.disasm.data
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 import top.wsdx233.r2droid.core.data.model.AddressOverview
+import top.wsdx233.r2droid.core.data.model.DisasmInstruction
 import top.wsdx233.r2droid.core.data.model.RegionKind
 import top.wsdx233.r2droid.core.data.model.Section
 import top.wsdx233.r2droid.feature.r2frida.data.FridaMapping
@@ -29,6 +31,30 @@ class DisasmAddressLayoutTest {
         assertEquals(RegionKind.EXECUTABLE, layout.overview.regionAt(0x1000)?.kind)
         assertEquals(RegionKind.WRITABLE, layout.overview.regionAt(0x507f)?.kind)
         assertNull(layout.overview.regionAt(0x30))
+    }
+
+    @Test fun manualJumpBelowTheSectionTableStillAllowsBackwardPaging() = runTest {
+        val layout = DisasmAddressLayout.forFile(
+            sections = listOf(Section(".dynamic", 352, 352, "-rw-", 0x2bc2d0, 0xf42d0, flags = 3)),
+            virtualAddressing = true, fileLength = 1011328, isElf = true,
+            ioMapsJson = """[{"from":2867360,"to":2878799},{"from":0,"to":114551}]"""
+        )
+        val manager = DisasmDataManager(layout.startAddress, layout.endAddress, { address, count ->
+            Result.success(List(count) { i ->
+                DisasmInstruction(addr = address + 4L * i, opcode = "nop", bytes = "1f2003d5",
+                    type = "nop", size = 4, disasm = "nop", family = null)
+            })
+        }, StandardTestDispatcher(testScheduler))
+
+        assertEquals(0L, layout.startAddress)
+        assertEquals(2878800L, layout.endAddress)
+        assertEquals(".dynamic", layout.overview.regionAt(0x2bc2d0)?.name)
+        val index = manager.jumpToAddress(0x9458)
+        assertEquals(0x9458L, manager.getAddressAt(index))
+        assertEquals(0x9454L, manager.getAddressAt(index - 1))
+        val beforePaging = manager.getAddressAt(0)!!
+        manager.loadMore(forward = false)
+        assertTrue(manager.getAddressAt(0)!! < beforePaging)
     }
 
     @Test fun physicalBoundsUseFileLengthAndExcludeUnbackedSections() {

@@ -1249,10 +1249,13 @@ class ProjectViewModel @Inject constructor(
                         )
                         val isElf = bin?.binType.equals("elf", ignoreCase = true) ||
                             bin?.binaryClass?.startsWith("ELF", ignoreCase = true) == true
+                        val ioMaps = if (virtual == true) {
+                            R2PipeManager.execute(session, "omj", markDirty = false).getOrNull()
+                        } else null
                         val localFile = resolveLocalFile(session.projectPath, bin)
                         val baseLayout = DisasmAddressLayout.forFile(
                             sections, virtual, localFile?.length() ?: fileLength(session.projectPath, bin),
-                            isElf
+                            isElf, ioMapsJson = ioMaps
                         )
                         val byteProfile = withContext(Dispatchers.IO) {
                             BinaryByteSampler.sampleForLayout(

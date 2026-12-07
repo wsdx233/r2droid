@@ -3,11 +3,14 @@ package top.wsdx233.r2droid.feature.disasm.data
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import org.json.JSONException
 import top.wsdx233.r2droid.core.data.model.AddressOverview
 import top.wsdx233.r2droid.core.data.model.AddressRegion
 import top.wsdx233.r2droid.core.data.model.BinaryByteProfile
 import top.wsdx233.r2droid.core.data.model.Section
 import top.wsdx233.r2droid.feature.r2frida.data.FridaMapping
+import top.wsdx233.r2droid.util.R2Sanitizer
+import top.wsdx233.r2droid.util.optUnsignedLongOrNull
 
 /** Frozen navigation bounds and region metadata, in the same address space as disassembly. */
 data class DisasmAddressLayout private constructor(
@@ -31,7 +34,8 @@ data class DisasmAddressLayout private constructor(
             sections: List<Section>,
             virtualAddressing: Boolean?,
             fileLength: Long?,
-            isElf: Boolean
+            isElf: Boolean,
+            ioMapsJson: String? = null
         ): DisasmAddressLayout {
             val overview = AddressOverview.of(sections.mapNotNull { section ->
                 when (virtualAddressing) {
@@ -63,7 +67,35 @@ data class DisasmAddressLayout private constructor(
             if (virtualAddressing == false) {
                 return DisasmAddressLayout(0, positiveLength(fileLength) ?: overview.endAddress ?: EMPTY_RANGE, overview)
             }
+            if (virtualAddressing == true) {
+                // Section metadata describes the overview, but stripped or partial section tables
+                // can omit mapped instructions. Use the live r2 mappings for pagination bounds.
+                ioMapBounds(ioMapsJson)?.let { bounds ->
+                    return DisasmAddressLayout(bounds.first.toLong(), (bounds.last + 1UL).toLong(), overview)
+                }
+            }
             return fromOverview(overview, fileLength)
+        }
+
+        private fun ioMapBounds(json: String?): ULongRange? {
+            if (json.isNullOrBlank()) return null
+            val maps = try {
+                R2Sanitizer.parseJsonArray(json)
+            } catch (_: JSONException) {
+                return null
+            }
+            var start = ULong.MAX_VALUE
+            var last = 0UL
+            for (i in 0 until maps.length()) {
+                val map = maps.optJSONObject(i) ?: continue
+                val from = map.optUnsignedLongOrNull("from")?.toULong() ?: continue
+                val to = map.optUnsignedLongOrNull("to")?.toULong() ?: continue
+                // omj reports an inclusive end; the viewer needs a representable exclusive end.
+                if (from > to || to == ULong.MAX_VALUE) continue
+                start = minOf(start, from)
+                last = maxOf(last, to)
+            }
+            return if (start <= last) start..last else null
         }
 
         internal fun forFrida(mappings: List<FridaMapping>, fileLength: Long? = null): DisasmAddressLayout {
