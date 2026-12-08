@@ -84,7 +84,8 @@ private val appLanguageOptions = mapOf(
     "en" to R.string.settings_language_english,
     "zh" to R.string.settings_language_chinese,
     "ru" to R.string.settings_language_russian,
-    "pt-BR" to R.string.settings_language_portuguese_brazil
+    "pt-BR" to R.string.settings_language_portuguese_brazil,
+    "pt-PT" to R.string.settings_language_portuguese_portugal
 )
 
 data class PersistedTreeAccess(

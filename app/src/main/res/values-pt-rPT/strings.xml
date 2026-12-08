@@ -1,4 +1,3 @@
-<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">R2Droid</string>
     <string name="terminal">Terminal</string>
@@ -179,6 +178,7 @@
     <string name="settings_language_chinese">中文</string>
     <string name="settings_language_russian">Русский</string>
     <string name="settings_language_portuguese_brazil">Português (Brasil)</string>
+    <string name="settings_language_portuguese_portugal">Português (Portugal)</string>
     <string name="settings_cancel">Cancelar</string>
     <string name="settings_save">Guardar</string>
     <string name="settings_content_label">Conteúdo</string>
