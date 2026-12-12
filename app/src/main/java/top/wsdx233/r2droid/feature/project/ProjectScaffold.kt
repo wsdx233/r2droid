@@ -1311,14 +1311,15 @@ fun ProjectScaffold(
                     xrefsData = xrefsState.data,
                     isLoading = xrefsState.isLoading,
                     targetAddress = xrefsState.targetAddress,
-                    showProgressiveWarning = showProgressiveXrefWarning,
+                    isScanning = xrefsState.isScanning,
+                    showProgressiveWarning = showProgressiveXrefWarning && !xrefsState.scanComplete && !xrefsState.isLoading,
                     onDismiss = { disasmViewModel.onEvent(DisasmEvent.DismissXrefs) },
                     onJump = { addr ->
+                        disasmViewModel.onEvent(DisasmEvent.DismissXrefs)
                         selectBuiltinCategory(MainCategory.Detail)
                         selectedDetailTabIndex = 1
                         viewModel.currentDetailTab = 1
                         viewModel.onEvent(ProjectEvent.JumpToAddress(addr))
-                        disasmViewModel.onEvent(DisasmEvent.DismissXrefs)
                     }
                 )
             }

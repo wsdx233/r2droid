@@ -5,8 +5,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 import top.wsdx233.r2droid.core.data.model.DisasmInstruction
 import top.wsdx233.r2droid.core.data.model.FunctionDetailInfo
 import top.wsdx233.r2droid.core.data.model.FunctionVariable
@@ -26,7 +24,6 @@ import top.wsdx233.r2droid.feature.project.data.prepareIndexedReferences
 import top.wsdx233.r2droid.util.ProgressiveAnalysis
 import top.wsdx233.r2droid.util.R2PipeManager
 import top.wsdx233.r2droid.util.R2Sanitizer
-import top.wsdx233.r2droid.util.optUnsignedLong
 import top.wsdx233.r2droid.util.suspendRunCatching
 
 import javax.inject.Inject
@@ -106,93 +103,39 @@ class DisasmRepository @Inject constructor(private val r2DataSource: R2DataSourc
         }
     }
 
-    suspend fun getXrefs(addr: Long): Result<XrefsData> {
-        prepareIndexedReferences(addr)
-        return runCatching {
-            val hexAddr = addr.toHexAddr()
-            // Get refs FROM current address (axfj)
-            val axfResult = r2DataSource.executeJson("axfj @ $hexAddr")
-            val refsFrom = mutableListOf<XrefWithDisasm>()
-            if (axfResult.isSuccess) {
-                val output = axfResult.getOrDefault("")
-                if (output.isNotBlank()) {
-                    val jsonArray = R2Sanitizer.parseJsonArray(output)
-                    for (i in 0 until jsonArray.length()) {
-                        val json = jsonArray.getJSONObject(i)
-                        val toAddr = json.optUnsignedLong("to", 0L)
-                        val fcnName = getFunctionNameForAddress(toAddr)
-                        val xref = Xref(
-                            type = json.optString("type", ""),
-                            from = json.optUnsignedLong("from", 0L),
-                            to = toAddr,
-                            opcode = json.optString("opcode", ""),
-                            fcnName = fcnName,
-                            refName = ""
-                        )
-                        val disasmInfo = getDisasmForAddress(xref.to)
-                        refsFrom.add(XrefWithDisasm(
-                            xref = xref,
-                            disasm = disasmInfo.first,
-                            instrType = disasmInfo.second,
-                            bytes = disasmInfo.third
-                        ))
-                    }
-                }
+    internal suspend fun getXrefs(
+        target: R2PipeManager.ActiveTarget,
+        addr: Long,
+        previous: XrefsData? = null
+    ): Result<XrefsData> = suspendRunCatching {
+        if (previous == null) prepareIndexedReferences(addr)
+        val hex = addr.toHexAddr()
+        // /r adds incoming edges only. Keep the outgoing column during the refresh.
+        val from = previous?.refsFrom ?: run {
+            val rows = target.xrefRows("axfj @ $hex")
+            List(rows.length()) { i ->
+                val ref = Xref.fromJson(rows.getJSONObject(i))
+                val name = target.xrefDetails("afij @ ${ref.to.toHexAddr()}")?.optString("name").orEmpty()
+                target.describeXref(ref.copy(fcnName = name), ref.to)
             }
-            
-            // Get refs TO current address (axtj)
-            val axtResult = r2DataSource.executeJson("axtj @ $hexAddr")
-            val refsTo = mutableListOf<XrefWithDisasm>()
-            if (axtResult.isSuccess) {
-                val output = axtResult.getOrDefault("")
-                if (output.isNotBlank()) {
-                    val jsonArray = R2Sanitizer.parseJsonArray(output)
-                    for (i in 0 until jsonArray.length()) {
-                        val json = jsonArray.getJSONObject(i)
-                        val xref = Xref(
-                            type = json.optString("type", ""),
-                            from = json.optUnsignedLong("from", 0L),
-                            to = addr, 
-                            opcode = json.optString("opcode", ""),
-                            fcnName = json.optString("fcn_name", ""),
-                            refName = json.optString("refname", "")
-                        )
-                        val disasmInfo = getDisasmForAddress(xref.from)
-                        refsTo.add(XrefWithDisasm(
-                            xref = xref,
-                            disasm = disasmInfo.first,
-                            instrType = disasmInfo.second,
-                            bytes = disasmInfo.third
-                        ))
-                    }
-                }
-            }
-            
-            XrefsData(refsFrom = refsFrom, refsTo = refsTo)
         }
+        val rows = target.xrefRows("axtj @ $hex")
+        val to = List(rows.length()) { i ->
+            val ref = Xref.fromJson(rows.getJSONObject(i)).copy(to = addr)
+            target.describeXref(ref, ref.from)
+        }
+        XrefsData(from, to)
     }
 
-    private suspend fun getDisasmForAddress(addr: Long): Triple<String, String, String> {
-        return try {
-            val result = r2DataSource.executeJson("pdj 1 @ ${addr.toHexAddr()}")
-            if (result.isSuccess) {
-                val output = result.getOrDefault("")
-                if (output.isNotBlank()) {
-                    val jsonArray = R2Sanitizer.parseJsonArray(output)
-                    if (jsonArray.length() > 0) {
-                        val json = jsonArray.getJSONObject(0)
-                        return Triple(
-                            json.optString("disasm", json.optString("opcode", "")),
-                            json.optString("type", ""),
-                            json.optString("bytes", "")
-                        )
-                    }
-                }
-            }
-            Triple("", "", "")
-        } catch (e: Exception) {
-            Triple("", "", "")
-        }
+    private suspend fun R2PipeManager.ActiveTarget.xrefRows(command: String) =
+        R2Sanitizer.parseJsonArray(execute(command, markDirty = false).getOrThrow().ifBlank { "[]" })
+
+    private suspend fun R2PipeManager.ActiveTarget.xrefDetails(command: String) =
+        suspendRunCatching { xrefRows(command).optJSONObject(0) }.getOrNull()
+
+    private suspend fun R2PipeManager.ActiveTarget.describeXref(ref: Xref, addr: Long): XrefWithDisasm {
+        val op = xrefDetails("pdj 1 @ ${addr.toHexAddr()}") ?: return XrefWithDisasm(ref)
+        return XrefWithDisasm(ref, op.optString("disasm", op.optString("opcode")), op.optString("type"), op.optString("bytes"))
     }
 
     // === Function Operations ===
@@ -345,25 +288,6 @@ class DisasmRepository @Inject constructor(private val r2DataSource: R2DataSourc
             if (jsonArray.length() > 0) {
                 top.wsdx233.r2droid.core.data.model.InstructionDetail.fromJson(jsonArray.getJSONObject(0))
             } else null
-        }
-    }
-
-    private suspend fun getFunctionNameForAddress(addr: Long): String {
-        return try {
-            val result = r2DataSource.executeJson("afij @ ${addr.toHexAddr()}")
-            if (result.isSuccess) {
-                val output = result.getOrDefault("")
-                if (output.isNotBlank() && output != "[]") {
-                    val jsonArray = R2Sanitizer.parseJsonArray(output)
-                    if (jsonArray.length() > 0) {
-                        val json = jsonArray.getJSONObject(0)
-                        return json.optString("name", "")
-                    }
-                }
-            }
-            ""
-        } catch (e: Exception) {
-            ""
         }
     }
 }

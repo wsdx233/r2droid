@@ -593,6 +593,7 @@
     <string name="progressive_running">正在分析 (aaa)…</string>
     <string name="progressive_failed">完整分析失败</string>
     <string name="progressive_xref_warning">后台分析完成前，交叉引用结果可能不完整。</string>
+    <string name="xrefs_scanning">正在全量扫描</string>
     <string name="progressive_status_title">后台分析</string>
     <string name="progressive_status_saved_title">已保存的分析</string>
     <string name="progressive_status_details">查看分析详情</string>

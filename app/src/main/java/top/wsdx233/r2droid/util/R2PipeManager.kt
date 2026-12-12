@@ -3,15 +3,19 @@ package top.wsdx233.r2droid.util
 import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.radare.r2pipe.kotlin.R2PipeSession
@@ -27,6 +31,7 @@ import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -107,6 +112,7 @@ object R2PipeManager {
     // manager entry points may use the raw transport; they serialize on the session mutex.
     private class ManagedPipe(val transport: R2PipeSession) : R2PipeSession {
         @Volatile var lease: EsilLease? = null
+        val scannedXrefs = ConcurrentHashMap.newKeySet<Long>()
         override fun isRunning(): Boolean = transport.isRunning()
         override fun cmd(command: String): String = rejectDirectAccess()
         override fun cmdStream(command: String): InputStream = rejectDirectAccess()
@@ -185,6 +191,25 @@ object R2PipeManager {
         }
 
         fun isCurrent(): Boolean = isCurrentConnectedSession(session, generation)
+
+        val canScanXrefs: Boolean get() = !session.isHttpMode && !session.isFridaSession &&
+            session.managedPipe.lease == null && session.progressiveAnalysis.needsXrefScan
+
+        fun hasScannedXrefs(address: Long) = address in session.managedPipe.scannedXrefs
+
+        suspend fun scanXrefs(address: Long): Boolean = withAnalysisLock(session, generation) {
+            if (hasScannedXrefs(address)) return@withAnalysisLock true
+            if (!canScanXrefs) return@withAnalysisLock false
+            val analysis = session.progressiveAnalysis
+            val epoch = analysis.interruptEpoch
+            val command = "/r ${R2Sanitizer.formatHexAddress(address)} " +
+                "@e:search.in=bin.sections.x,search.from=-1,search.to=-1,search.maxhits=0"
+            scanAndDrain(session, command)
+            currentCoroutineContext().ensureActive()
+            if (analysis.interruptEpoch != epoch || !isCurrent()) return@withAnalysisLock false
+            session.managedPipe.scannedXrefs.add(address)
+            true
+        }.getOrDefault(false)
 
         suspend fun execute(
             command: String,
@@ -277,15 +302,17 @@ object R2PipeManager {
         get() = activeSession()?.isFridaSession == true
 
     /** Background units use the same admission checks, but never flood the console or dirty the UI. */
-    internal suspend fun <T> analysisTransaction(session: R2Session, block: ((String) -> String) -> T): Result<T> {
-        val generation = sessionId
+    internal suspend fun <T> analysisTransaction(session: R2Session, block: ((String) -> String) -> T): Result<T> =
+        withAnalysisLock(session, sessionId) { block { pipeCmd(session, it) } }
+
+    private suspend fun <T> withAnalysisLock(session: R2Session, generation: Int, block: suspend () -> T): Result<T> {
         return withContext(Dispatchers.IO) {
             session.mutex.withLock {
                 if (!isCurrentConnectedSession(session, generation) || session.managedPipe.lease != null) {
                     return@withLock Result.failure(IllegalStateException("Analysis session is unavailable"))
                 }
                 try {
-                    Result.success(block { pipeCmd(session, it) })
+                    Result.success(block())
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -293,6 +320,27 @@ object R2PipeManager {
                     Result.failure(e)
                 }
             }
+        }
+    }
+
+    // Arm cancellation only after /r was written. Keep the mutex until BOTH the NUL frame
+    // and any in-flight SIGINT delivery finish, so the next command cannot receive our signal.
+    private suspend fun scanAndDrain(session: R2Session, command: String) = coroutineScope {
+        ensureActive()
+        val response = StdioResponseStream(pipeCmdStream(session, command))
+        val draining = AtomicBoolean(true)
+        val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                if (draining.get() && session.isConnected.get()) session.managedPipe.transport.interrupt()
+            }
+        }
+        try {
+            response.close() // /r writes native xrefs; its textual output is not needed.
+        } finally {
+            draining.set(false)
+            watcher.cancel()
         }
     }
 
@@ -799,6 +847,7 @@ object R2PipeManager {
                     val index = if (markDirty && owner == null) session.analysisIndex else null
                     val revision = index?.editRevision
                     val result = try { run() } finally {
+                        if (markDirty && owner == null) session.managedPipe.scannedXrefs.clear()
                         if (index != null && revision == index.editRevision) index.requireFullSave()
                     }
                     if (markDirty && owner == null) synchronized(sessionsLock) {

@@ -59,6 +59,8 @@ data class XrefsState(
     val visible: Boolean = false,
     val data: XrefsData = XrefsData(),
     val isLoading: Boolean = false,
+    val isScanning: Boolean = false,
+    val scanComplete: Boolean = false,
     val targetAddress: Long = 0L
 )
 
@@ -1368,30 +1370,34 @@ class DisasmViewModel @Inject constructor(
     // === Xrefs ===
     
     fun fetchXrefs(addr: Long) {
-        // Show loading
-        _xrefsState.value = _xrefsState.value.copy(
-            visible = true, 
-            isLoading = true, 
-            data = XrefsData(),
-            targetAddress = addr
-        )
-        
+        val session = R2PipeManager.activeSession() ?: return
+        val target = R2PipeManager.captureActiveTarget(session.pipe) ?: return
         xrefsJob?.cancel()
+        _xrefsState.value = XrefsState(visible = true, isLoading = true, targetAddress = addr)
         xrefsJob = viewModelScope.launch {
-            val session = R2PipeManager.activeSession() ?: return@launch
+            val loading = _xrefsState.value
             session.progressiveAnalysis.prioritize(addr)
-            if (session.pipe !== R2PipeManager.activeSessionPipe) return@launch
-            val result = disasmRepository.getXrefs(addr)
+            val known = disasmRepository.getXrefs(target, addr).getOrDefault(XrefsData())
             currentCoroutineContext().ensureActive()
-            if (session.pipe !== R2PipeManager.activeSessionPipe) return@launch
-            val xrefsData = result.getOrElse { XrefsData() }
-            _xrefsState.value = _xrefsState.value.copy(isLoading = false, data = xrefsData)
+            if (!target.isCurrent()) return@launch
+            val complete = target.hasScannedXrefs(addr)
+            val scanning = !complete && target.canScanXrefs
+            val current = loading.copy(data = known, isLoading = false, isScanning = scanning, scanComplete = complete)
+            _xrefsState.value = current
+            if (!scanning) return@launch
+
+            val scanned = target.scanXrefs(addr)
+            val refreshed = if (scanned) disasmRepository.getXrefs(target, addr, known).getOrNull() else null
+            currentCoroutineContext().ensureActive()
+            if (target.isCurrent()) {
+                _xrefsState.value = current.copy(data = refreshed ?: known, isScanning = false, scanComplete = refreshed != null)
+            }
         }
     }
     
     fun dismissXrefs() {
         xrefsJob?.cancel()
-        _xrefsState.value = _xrefsState.value.copy(visible = false)
+        _xrefsState.value = XrefsState()
     }
 
     private suspend fun prepareFunction(address: Long): Boolean {

@@ -653,6 +653,7 @@
     <string name="progressive_running">Идёт анализ (aaa)…</string>
     <string name="progressive_failed">Ошибка полного анализа</string>
     <string name="progressive_xref_warning">До завершения фонового анализа список ссылок может быть неполным.</string>
+    <string name="xrefs_scanning">Идёт полное сканирование</string>
     <string name="progressive_status_title">Фоновый анализ</string>
     <string name="progressive_status_saved_title">Сохранённый анализ</string>
     <string name="progressive_status_details">Показать ход анализа</string>

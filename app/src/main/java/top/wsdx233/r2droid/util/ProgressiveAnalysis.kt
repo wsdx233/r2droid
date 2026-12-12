@@ -54,6 +54,8 @@ internal class ProgressiveAnalysis(
     private val interrupts = AtomicLong()
     private val worker = Mutex()
     private val pending get() = enabled && full.value != Status.Complete && full.value != Status.Running
+    val needsXrefScan get() = pending && state.value.phase != AnalysisPhase.Complete
+    val interruptEpoch get() = interrupts.get()
     private val candidates = LinkedHashSet<Long>()
     private val attempted = HashSet<Long>()
     private val changed = LinkedHashMap<Long, FunctionEntity>()

@@ -21,6 +21,8 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 import top.wsdx233.r2droid.R
+import top.wsdx233.r2droid.core.data.model.Xref
+import top.wsdx233.r2droid.core.data.model.XrefWithDisasm
 import top.wsdx233.r2droid.core.data.model.XrefsData
 import top.wsdx233.r2droid.core.ui.dialogs.FunctionXrefsDialog
 import top.wsdx233.r2droid.core.ui.dialogs.XrefsDialog
@@ -61,14 +63,16 @@ class ProgressiveAnalysisUiTest {
     @Test
     fun addressXrefsShowProgressInsteadOfNoResultsUntilScanFinishes() {
         val loading = mutableStateOf(true)
-        val resultsMayBeIncomplete = mutableStateOf(true)
+        val scanning = mutableStateOf(false)
+        val data = mutableStateOf(XrefsData())
         compose.setContent {
             MaterialTheme {
                 XrefsDialog(
-                    xrefsData = XrefsData(),
+                    xrefsData = data.value,
                     isLoading = loading.value,
+                    isScanning = scanning.value,
                     targetAddress = 0x1000L,
-                    showProgressiveWarning = resultsMayBeIncomplete.value,
+                    showProgressiveWarning = scanning.value,
                     onDismiss = {},
                     onJump = {}
                 )
@@ -80,14 +84,24 @@ class ProgressiveAnalysisUiTest {
         val warning = compose.onNodeWithText(label(R.string.progressive_xref_warning))
         progress.assertIsDisplayed()
         empty.assertDoesNotExist()
-        warning.assertIsDisplayed()
+        val footer = compose.onNodeWithText(label(R.string.xrefs_scanning))
+        footer.assertDoesNotExist()
 
-        compose.runOnIdle { loading.value = false }
+        compose.runOnIdle { loading.value = false; scanning.value = true }
+        progress.assertIsDisplayed()
+        footer.assertIsDisplayed()
+        warning.assertDoesNotExist()
+        empty.assertDoesNotExist()
+
+        compose.runOnIdle {
+            data.value = XrefsData(refsTo = listOf(XrefWithDisasm(Xref("CALL", 0x2000, 0x1000))))
+        }
+        compose.onNodeWithText("0x2000").assertIsDisplayed()
+        footer.assertIsDisplayed()
+        compose.runOnIdle { scanning.value = false; data.value = XrefsData() }
         progress.assertDoesNotExist()
         empty.assertIsDisplayed()
-        warning.assertIsDisplayed()
-
-        compose.runOnIdle { resultsMayBeIncomplete.value = false }
+        footer.assertDoesNotExist()
         warning.assertDoesNotExist()
     }
 

@@ -3,11 +3,17 @@ package top.wsdx233.r2droid.util
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import java.io.InputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,6 +25,9 @@ import org.radare.r2pipe.kotlin.R2PipeSession
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import top.wsdx233.r2droid.R
+import top.wsdx233.r2droid.core.data.prefs.SettingsManager
+import top.wsdx233.r2droid.core.data.source.R2PipeDataSource
+import top.wsdx233.r2droid.feature.disasm.data.DisasmRepository
 import top.wsdx233.r2droid.feature.debug.data.DebugBackend
 import top.wsdx233.r2droid.feature.debug.data.DebugSessionConfig
 import top.wsdx233.r2droid.feature.debug.data.NativeR2DebuggerBackend
@@ -100,6 +109,86 @@ class R2PipeLifecycleTest {
         assertFalse(active.second.closed)
     }
 
+    @Test fun cancellingAnOwnedScanDrainsAndWaitsForSignalBeforeReusingThePipe() = runBlocking {
+        val original = session("original")
+        val (session, transport) = original
+        install(original)
+        session.progressiveAnalysis.enabled = true
+        val target = R2PipeManager.captureActiveTarget()!!
+        val reading = CompletableDeferred<Unit>()
+        val signal = CountDownLatch(1)
+        val drained = CompletableDeferred<Unit>()
+        val finishSignal = CountDownLatch(1)
+        transport.stream = {
+            object : InputStream() {
+                override fun read(): Int {
+                    reading.complete(Unit)
+                    check(signal.await(5, TimeUnit.SECONDS))
+                    return -1
+                }
+                override fun close() { drained.complete(Unit) }
+            }
+        }
+        transport.onInterrupt = {
+            signal.countDown()
+            check(finishSignal.await(5, TimeUnit.SECONDS))
+        }
+        val job = launch { target.scanXrefs(0x1000) }
+        try {
+            withTimeout(5000) { reading.await() }
+            install(session("new"), original)
+            job.cancel()
+            withTimeout(5000) { drained.await() }
+            assertTrue(session.mutex.isLocked)
+            assertFalse(session.progressiveAnalysis.progress.value.paused)
+        } finally {
+            finishSignal.countDown()
+            job.cancelAndJoin()
+        }
+        assertFalse(session.mutex.isLocked)
+        assertFalse(target.hasScannedXrefs(0x1000))
+        assertEquals(1, transport.interrupts)
+    }
+
+    @Test fun queuedCancellationNeverSignalsAndSuccessfulScanRefreshesOnlyOnce() = runBlocking {
+        SettingsManager.initialize(ApplicationProvider.getApplicationContext<Application>())
+        val entry = session("test")
+        val (session, transport) = entry
+        install(entry)
+        val target = R2PipeManager.captureActiveTarget()!!
+        assertFalse(target.scanXrefs(0x1000))
+        session.progressiveAnalysis.enabled = true
+        session.mutex.lock()
+        try {
+            val queued = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { target.scanXrefs(0x1000) }
+            queued.cancelAndJoin()
+        } finally {
+            session.mutex.unlock()
+        }
+        var scans = 0
+        transport.stream = { command ->
+            check(command.startsWith("/r 0x1000 "))
+            scans++
+            "hit".byteInputStream()
+        }
+        transport.command = { cmd ->
+            when (cmd) {
+                "axtj @ 0x1000" -> if (scans == 0) "[]" else """[{"from":8192,"type":"CALL"}]"""
+                else -> "[]"
+            }
+        }
+        val repository = DisasmRepository(R2PipeDataSource())
+        val known = repository.getXrefs(target, 0x1000).getOrThrow()
+        assertTrue(known.refsTo.isEmpty())
+        assertTrue(target.scanXrefs(0x1000))
+        val refreshed = repository.getXrefs(target, 0x1000, known).getOrThrow()
+        assertEquals(0x2000L, refreshed.refsTo.single().xref.from)
+        assertTrue(target.scanXrefs(0x1000))
+        assertEquals(1, scans)
+        assertEquals(0, transport.interrupts)
+        assertFalse(session.isDirtyAfterSave)
+    }
+
     private fun install(vararg entries: Pair<R2PipeManager.R2Session, FakeTransport>) {
         sessions.value = entries.associate { it.first.sessionId to it.first }
         activeSessionId.value = entries.first().first.sessionId
@@ -131,9 +220,16 @@ class R2PipeLifecycleTest {
     private class FakeTransport : R2PipeSession {
         var closed = false
         override fun isRunning() = !closed
-        override fun cmd(command: String): String = error("Unexpected command: $command")
-        override fun cmdStream(command: String): InputStream = error("Unexpected stream command: $command")
-        override fun interrupt() = error("Unexpected interrupt")
+        var command: (String) -> String = { error("Unexpected command: $it") }
+        var stream: (String) -> InputStream = { error("Unexpected stream command: $it") }
+        var onInterrupt: () -> Unit = { error("Unexpected interrupt") }
+        var interrupts = 0
+        override fun cmd(command: String) = this.command(command)
+        override fun cmdStream(command: String) = stream(command)
+        override fun interrupt() {
+            interrupts++
+            onInterrupt()
+        }
         override fun forceClose() { closed = true }
         override fun close() { closed = true }
     }

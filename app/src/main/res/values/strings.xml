@@ -650,6 +650,7 @@
     <string name="progressive_running">Analyzing (aaa)…</string>
     <string name="progressive_failed">Full analysis failed</string>
     <string name="progressive_xref_warning">Reference results may be incomplete until background analysis finishes.</string>
+    <string name="xrefs_scanning">Running full scan</string>
     <string name="progressive_status_title">Background analysis</string>
     <string name="progressive_status_saved_title">Saved analysis</string>
     <string name="progressive_status_details">Show analysis details</string>

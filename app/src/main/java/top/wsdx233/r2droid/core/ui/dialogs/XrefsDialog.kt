@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -38,6 +39,7 @@ import top.wsdx233.r2droid.ui.theme.LocalAppFont
 fun XrefsDialog(
     xrefsData: XrefsData,
     isLoading: Boolean,
+    isScanning: Boolean,
     targetAddress: Long,
     showProgressiveWarning: Boolean,
     onDismiss: () -> Unit,
@@ -61,7 +63,7 @@ fun XrefsDialog(
             }
         },
         text = {
-            if (isLoading || hasNoRefs) {
+            if (isLoading || (hasNoRefs && !isScanning)) {
                 Box(
                     modifier = Modifier.fillMaxWidth().height(100.dp),
                     contentAlignment = Alignment.Center
@@ -72,7 +74,7 @@ fun XrefsDialog(
                         Text(stringResource(R.string.xrefs_no_found), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-            } else {
+            } else if (!hasNoRefs) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -167,7 +169,7 @@ fun XrefsDialog(
                         }
                         
                         // List
-                        if (xrefsData.refsTo.isEmpty()) {
+                        if (xrefsData.refsTo.isEmpty() && !isScanning) {
                             Box(
                                 modifier = Modifier.fillMaxWidth().weight(1f),
                                 contentAlignment = Alignment.Center
@@ -197,15 +199,33 @@ fun XrefsDialog(
             }
         },
         confirmButton = {
-            XrefsDialogFooter(showProgressiveWarning, stringResource(R.string.xrefs_close), onDismiss)
+            XrefsDialogFooter(showProgressiveWarning, stringResource(R.string.xrefs_close), onDismiss, isScanning)
         }
     )
 }
 
 @Composable
-internal fun XrefsDialogFooter(showProgressiveWarning: Boolean, closeLabel: String, onDismiss: () -> Unit) {
+internal fun XrefsDialogFooter(
+    showProgressiveWarning: Boolean,
+    closeLabel: String,
+    onDismiss: () -> Unit,
+    isScanning: Boolean = false
+) {
     Column(horizontalAlignment = Alignment.End) {
-        if (showProgressiveWarning) {
+        if (isScanning) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Text(
+                    text = stringResource(R.string.xrefs_scanning),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else if (showProgressiveWarning) {
             Text(
                 text = stringResource(R.string.progressive_xref_warning),
                 modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),

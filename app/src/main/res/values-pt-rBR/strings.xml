@@ -620,6 +620,7 @@
     <string name="progressive_running">Analisando (aaa)…</string>
     <string name="progressive_failed">Falha na análise completa</string>
     <string name="progressive_xref_warning">Os resultados de referências podem estar incompletos até o fim da análise em segundo plano.</string>
+    <string name="xrefs_scanning">Varredura completa em andamento</string>
     <string name="progressive_status_title">Análise em segundo plano</string>
     <string name="progressive_status_saved_title">Análise salva</string>
     <string name="progressive_status_details">Detalhes da análise</string>
