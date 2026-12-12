@@ -338,6 +338,7 @@
     <string name="search_relocations_hint">Search Relocations...</string>
     <string name="search_strings_hint">Search Strings...</string>
     <string name="search_functions_hint">Search Functions...</string>
+    <string name="function_candidate">Unanalyzed</string>
 
     <!-- Global Search -->
     <string name="proj_tab_search">Search</string>
@@ -612,6 +613,14 @@
     <string name="analysis_target_file">Target File</string>
     <string name="analysis_level_title">Analysis Level</string>
     <string name="analysis_level_none">None</string>
+    <string name="analysis_none_desc">Skip automatic analysis</string>
+    <string name="analysis_level_progressive">Progressive analysis</string>
+    <string name="analysis_progressive_desc">Analyze functions on demand and scan references in the background</string>
+    <string name="analysis_progressive_estimate">No upfront analysis</string>
+    <string name="progressive_run_full">Run full analysis (aaa)</string>
+    <string name="progressive_running">Analyzing (aaa)…</string>
+    <string name="progressive_failed">Full analysis failed</string>
+    <string name="progressive_xref_warning">Progressive analysis may miss some references.</string>
     <string name="analysis_level_auto">Auto (aaa)</string>
     <string name="analysis_level_experimental">Experimental (aaaa)</string>
     <string name="analysis_level_custom">Custom</string>

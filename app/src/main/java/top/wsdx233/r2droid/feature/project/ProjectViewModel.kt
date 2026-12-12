@@ -24,6 +24,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicReference
@@ -39,6 +41,7 @@ import top.wsdx233.r2droid.feature.project.data.ProjectRepository
 import top.wsdx233.r2droid.feature.project.data.SavedProjectRepository
 import top.wsdx233.r2droid.feature.r2frida.data.R2FridaRepository
 import top.wsdx233.r2droid.util.ProjectFileUtils
+import top.wsdx233.r2droid.util.ProgressiveAnalysis
 import top.wsdx233.r2droid.util.R2PipeManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -491,7 +494,7 @@ class ProjectViewModel @Inject constructor(
             is ProjectEvent.LoadImports -> loadImports(event.forceRefresh)
             is ProjectEvent.LoadRelocations -> loadRelocations(event.forceRefresh)
             is ProjectEvent.LoadStrings -> loadStrings(event.forceRefresh)
-            is ProjectEvent.LoadFunctions -> loadFunctions(event.forceRefresh)
+            is ProjectEvent.LoadFunctions -> loadFunctions(event.forceRefresh, fromList = true)
             is ProjectEvent.LoadDecompilation -> loadDecompilation()
             is ProjectEvent.JumpAndDecompile -> jumpAndDecompile(event.address)
             is ProjectEvent.SwitchDecompiler -> switchDecompiler(event.decompilerType)
@@ -542,6 +545,8 @@ class ProjectViewModel @Inject constructor(
     }
 
     private fun clearFunctionsCache() {
+        candidatesJob?.cancel()
+        candidatesJob = null
         viewModelScope.launch {
             functionDao.clearAll()
             val current = _uiState.value as? ProjectUiState.Success
@@ -668,6 +673,8 @@ class ProjectViewModel @Inject constructor(
     private var relocationsSyncJob: Job? = null
     private var stringsSyncJob: Job? = null
     private var functionsSyncJob: Job? = null
+    private var candidatesJob: Job? = null
+    private var analysisChangesJob: Job? = null
     private var decompilationJob: Job? = null
     private var graphJob: Job? = null
 
@@ -681,6 +688,9 @@ class ProjectViewModel @Inject constructor(
         relocationsSyncJob?.cancel()
         stringsSyncJob?.cancel()
         functionsSyncJob?.cancel()
+        candidatesJob?.cancel()
+        candidatesJob = null
+        analysisChangesJob?.cancel()
         decompilationJob?.cancel()
         graphJob?.cancel()
         _sectionsSyncing.value = false
@@ -825,6 +835,7 @@ class ProjectViewModel @Inject constructor(
                 }
                 val replayReport = preparedReplay.prepared.report
                 val restoredProject = preparedReplay.project
+                openedSession?.progressiveAnalysis?.enabled = restoredProject.analysisLevel == ProgressiveAnalysis.LEVEL
                 
                 // Load Data (Overview only) and await before entry-point seek
                 if (!loadOverviewSuspend()) return@launch
@@ -940,12 +951,15 @@ class ProjectViewModel @Inject constructor(
                  }
                  
                  // Open Session
-                 val openResult = R2PipeManager.open(context, openFilePath, flags.trim(), writeCacheEnabled)
+                 val openResult = R2PipeManager.createSession(context, openFilePath, flags.trim(), writeCacheEnabled)
 
                  if (openResult.isSuccess) {
-                     // Run Analysis
-                     if (analysisCmd.isNotBlank() && analysisCmd != "none") {
-                         R2PipeManager.execute("$analysisCmd; iIj")
+                     val session = R2PipeManager.sessions.value[openResult.getOrThrow()] ?: return@launch
+                     if (session.pipe !== R2PipeManager.activeSessionPipe) return@launch
+                     if (analysisCmd == ProgressiveAnalysis.LEVEL) {
+                         session.progressiveAnalysis.enabled = true
+                     } else if (analysisCmd.isNotBlank() && analysisCmd != "none") {
+                         R2PipeManager.execute(session, "$analysisCmd; iIj")
                      }
                      // Load Data (Overview only) and wait before entry-point seek / auto-save
                      if (!loadOverviewSuspend()) {
@@ -1117,6 +1131,7 @@ class ProjectViewModel @Inject constructor(
 
             reopenedSession.currentProjectId = restoredProjectId
             reopenedSession.isDirtyAfterSave = restoredDirty
+            reopenedSession.progressiveAnalysis.enabled = previousSession.progressiveAnalysis.enabled
 
             if (reopenedSession.isFridaSession) {
                 showFridaSession(currentOffset)
@@ -1140,6 +1155,7 @@ class ProjectViewModel @Inject constructor(
                     sessionToken = sessionToken
                 )
 
+                observeAnalysis(reopenedSession)
                 loadSections()
                 if (previousState?.symbols != null) loadSymbols(forceRefresh = true)
                 if (previousState?.exports != null) loadExports(forceRefresh = true)
@@ -1216,6 +1232,7 @@ class ProjectViewModel @Inject constructor(
             sessionToken = activeToken
         )
 
+        R2PipeManager.activeSession()?.let { observeAnalysis(it) }
         // Populate Room and capture the initial Disassembly overview from the same stream.
         loadSections()
         return true
@@ -1296,6 +1313,11 @@ class ProjectViewModel @Inject constructor(
                 }
                 currentCoroutineContext().ensureActive()
                 updateSessionState(session.pipe) { it.copy(sections = resolvedSections) }
+                if (session.progressiveAnalysis.needsReferences) {
+                    session.jobScope.launch {
+                        session.progressiveAnalysis.scanReferences(resolvedSections, background = true)
+                    }
+                }
             } finally {
                 if (sectionSyncJob === coroutineContext[Job] && session.pipe === R2PipeManager.activeSessionPipe) {
                     _sectionsSyncing.value = false
@@ -1453,19 +1475,80 @@ class ProjectViewModel @Inject constructor(
         }
     }
 
-    fun loadFunctions(forceRefresh: Boolean = false) {
+    private fun observeAnalysis(session: R2PipeManager.R2Session) {
+        analysisChangesJob?.cancel()
+        candidatesJob?.cancel()
+        candidatesJob = null
+        val analysis = session.progressiveAnalysis
+        if (!analysis.enabled) return
+        analysisChangesJob = viewModelScope.launch {
+            analysis.functionChanges.drop(1).collect {
+                if (session.pipe !== R2PipeManager.activeSessionPipe) return@collect
+                loadFunctions(forceRefresh = true)
+                _globalDataInvalidated.value = System.currentTimeMillis()
+                if (analysis.status.value == ProgressiveAnalysis.Status.Complete) {
+                    invalidateDecompilationAndGraph()
+                }
+            }
+        }
+    }
+
+    fun runFullAnalysis() {
+        val current = _uiState.value as? ProjectUiState.Success ?: return
+        val session = R2PipeManager.activeSession()?.takeIf { it.pipe === current.sessionToken } ?: return
+        val target = R2PipeManager.captureActiveTarget(session.pipe) ?: return
+        viewModelScope.launch {
+            try {
+                session.progressiveAnalysis.runFull {
+                    target.checkedTransaction("aaa", markDirty = true) { it("aaa") }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("ProjectViewModel", "Full analysis failed", e)
+            }
+        }
+    }
+
+    private fun loadFunctionCandidates(session: R2PipeManager.R2Session, info: BinInfo?) {
+        val analysis = session.progressiveAnalysis
+        if (!analysis.enabled || candidatesJob != null || analysis.status.value == ProgressiveAnalysis.Status.Complete) return
+        candidatesJob = viewModelScope.launch(Dispatchers.IO) {
+            binInfoRepository.addFunctionCandidates(session, info) {
+                val ready = uiState.first { state ->
+                    state !is ProjectUiState.Success || state.sessionToken !== session.pipe || state.sections != null
+                }
+                (ready as? ProjectUiState.Success)?.takeIf { it.sessionToken === session.pipe }?.sections.orEmpty()
+            }
+        }
+    }
+
+    fun loadFunctions(forceRefresh: Boolean = false, fromList: Boolean = false) {
         val current = _uiState.value as? ProjectUiState.Success ?: return
         val session = R2PipeManager.activeSession() ?: return
         if (session.pipe !== current.sessionToken) return
-        if (!forceRefresh && current.functions != null) return
+        if (!forceRefresh && current.functions != null) {
+            if (fromList) loadFunctionCandidates(session, current.binInfo)
+            return
+        }
+        if (!fromList && !forceRefresh && functionsSyncJob?.isActive == true) return
+        val preserve = current.functions != null && !fromList && session.progressiveAnalysis.enabled &&
+            session.progressiveAnalysis.status.value != ProgressiveAnalysis.Status.Complete
+        if (!preserve) {
+            candidatesJob?.cancel()
+            candidatesJob = null
+        }
 
         functionsSyncJob?.cancel()
         functionsSyncJob = viewModelScope.launch {
             _functionsSyncing.value = true
             try {
-                val res = binInfoRepository.syncFunctionsToDb(session)
+                val res = binInfoRepository.syncFunctionsToDb(session, preserveCandidates = preserve)
                 if (res.isSuccess) {
                     updateSessionState(session.pipe) { it.copy(functions = emptyList()) }
+                    if (fromList && session.pipe === R2PipeManager.activeSessionPipe) {
+                        loadFunctionCandidates(session, current.binInfo)
+                    }
                     refreshDisasmStructureOverlay()
                 }
             } finally {
@@ -1496,6 +1579,9 @@ class ProjectViewModel @Inject constructor(
         )
         
         viewModelScope.launch {
+            val session = R2PipeManager.activeSession() ?: return@launch
+            session.progressiveAnalysis.scanReferences(session.cachedSections)
+            if (session.pipe !== R2PipeManager.activeSessionPipe) return@launch
             val result = repository.getXrefs(addr)
             val xrefsData = result.getOrElse { XrefsData() }
             _xrefsState.value = _xrefsState.value.copy(isLoading = false, data = xrefsData)
@@ -1640,7 +1726,15 @@ class ProjectViewModel @Inject constructor(
         graphJob = viewModelScope.launch {
             updateSessionState(token) { it.copy(graphLoading = true, graphType = graphType, graphData = null) }
 
-            val funcStart = repository.getFunctionStart(currentOffset).getOrDefault(currentOffset)
+            val address = currentOffset
+            val session = R2PipeManager.activeSession()?.takeIf { it.pipe === token } ?: return@launch
+            if (graphType != GraphType.GlobalCallGraph) session.progressiveAnalysis.ensureFunction(address)
+            if (graphType == GraphType.XrefGraph || graphType == GraphType.DataRefGraph) {
+                session.progressiveAnalysis.scanReferences(session.cachedSections)
+            }
+            if (token !== R2PipeManager.activeSessionPipe) return@launch
+            val funcStart = repository.getFunctionStart(address).getOrDefault(address)
+            if (token !== R2PipeManager.activeSessionPipe) return@launch
             val result = when (graphType) {
                 GraphType.FunctionFlow -> repository.getFunctionGraph(funcStart)
                 GraphType.XrefGraph -> repository.getXrefGraph(funcStart)
@@ -1673,7 +1767,12 @@ class ProjectViewModel @Inject constructor(
         decompilationJob?.cancel()
         decompilationJob = viewModelScope.launch {
             updateSessionState(token) { it.copy(decompilationLoading = true, decompilationError = null) }
-            val funcStart = repository.getFunctionStart(currentOffset).getOrDefault(currentOffset)
+            val address = currentOffset
+            val session = R2PipeManager.activeSession()?.takeIf { it.pipe === token } ?: return@launch
+            session.progressiveAnalysis.ensureFunction(address)
+            if (token !== R2PipeManager.activeSessionPipe) return@launch
+            val funcStart = repository.getFunctionStart(address).getOrDefault(address)
+            if (token !== R2PipeManager.activeSessionPipe) return@launch
             val result = repository.getDecompilation(funcStart, _currentDecompiler.value)
 
             updateSessionState(token) { state ->

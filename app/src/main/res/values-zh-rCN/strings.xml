@@ -281,6 +281,7 @@
     <string name="search_relocations_hint">搜索重定位...</string>
     <string name="search_strings_hint">搜索字符串...</string>
     <string name="search_functions_hint">搜索函数...</string>
+    <string name="function_candidate">未分析</string>
 
     <!-- Global Search -->
     <string name="proj_tab_search">搜索</string>
@@ -555,6 +556,14 @@
     <string name="analysis_target_file">目标文件</string>
     <string name="analysis_level_title">分析级别</string>
     <string name="analysis_level_none">无</string>
+    <string name="analysis_none_desc">不自动分析</string>
+    <string name="analysis_level_progressive">渐进式分析</string>
+    <string name="analysis_progressive_desc">按需分析函数，后台扫描交叉引用</string>
+    <string name="analysis_progressive_estimate">打开时跳过分析</string>
+    <string name="progressive_run_full">完整分析 (aaa)</string>
+    <string name="progressive_running">正在分析 (aaa)…</string>
+    <string name="progressive_failed">完整分析失败</string>
+    <string name="progressive_xref_warning">渐进式分析可能漏掉一些引用。</string>
     <string name="analysis_level_auto">自动 (aaa)</string>
     <string name="analysis_level_experimental">实验性 (aaaa)</string>
     <string name="analysis_level_custom">自定义</string>

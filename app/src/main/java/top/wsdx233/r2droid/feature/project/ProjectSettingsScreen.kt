@@ -57,14 +57,16 @@ import top.wsdx233.r2droid.feature.manual.R2ManualScreen
 import top.wsdx233.r2droid.feature.r2frida.R2FridaViewModel
 import top.wsdx233.r2droid.feature.r2frida.StaticProjectLoadState
 import top.wsdx233.r2droid.feature.r2frida.data.FridaMapping
+import top.wsdx233.r2droid.util.ProgressiveAnalysis.Status
 import top.wsdx233.r2droid.util.R2PipeManager
 import top.wsdx233.r2droid.util.TerminalLauncher
 import kotlinx.coroutines.launch
 
 @Composable
-fun ProjectSettingsScreen(
+internal fun ProjectSettingsScreen(
     viewModel: ProjectViewModel,
     r2fridaViewModel: R2FridaViewModel,
+    progressiveAnalysisStatus: Status?,
     onReconnect: () -> Unit
 ) {
     val context = LocalContext.current
@@ -105,6 +107,8 @@ fun ProjectSettingsScreen(
     if (showAnalysis) {
         AnalysisBottomSheet(
             onDismiss = { showAnalysis = false },
+            progressiveAnalysisStatus = progressiveAnalysisStatus,
+            onRunFullAnalysis = { viewModel.runFullAnalysis() },
             onAnalysisComplete = { viewModel.onEvent(ProjectEvent.RefreshAllViews) }
         )
     }
@@ -431,6 +435,8 @@ fun ProjectSettingsScreen(
             }
         }
         
+        ProgressiveFullAnalysisAction(progressiveAnalysisStatus) { viewModel.runFullAnalysis() }
+
         // Analysis Section
         Card(
             modifier = Modifier
@@ -706,9 +712,31 @@ fun ProjectSettingsScreen(
 }
 
 @Composable
+internal fun ProgressiveFullAnalysisAction(status: Status?, onRun: () -> Unit) {
+    if (status == null || status == Status.Complete) return
+
+    val running = status == Status.Running
+    val failed = status == Status.Failed
+    ProjectActionCard(
+        title = stringResource(R.string.progressive_run_full),
+        description = when (status) {
+            Status.Running -> stringResource(R.string.progressive_running)
+            Status.Failed -> stringResource(R.string.progressive_failed)
+            else -> null
+        },
+        icon = Icons.Default.Science,
+        loading = running,
+        enabled = !running,
+        containerColor = if (failed) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
+        contentColor = if (failed) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+        onClick = onRun
+    )
+}
+
+@Composable
 private fun ProjectActionCard(
     title: String,
-    description: String,
+    description: String?,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     loading: Boolean = false,
     enabled: Boolean = true,
@@ -748,11 +776,13 @@ private fun ProjectActionCard(
                     style = MaterialTheme.typography.titleSmall,
                     color = contentColor
                 )
-                Text(
-                    text = description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = contentColor.copy(alpha = if (enabled) 0.7f else 0.45f)
-                )
+                if (description != null) {
+                    Text(
+                        text = description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = contentColor.copy(alpha = if (enabled) 0.7f else 0.45f)
+                    )
+                }
             }
         }
     }

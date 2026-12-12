@@ -155,7 +155,9 @@ class SavedProjectRepository @Inject constructor(@ApplicationContext private val
                         fileSize = File(binaryPath).length(),
                         archType = arch,
                         binType = binType,
-                        analysisLevel = analysisLevel,
+                        analysisLevel = if (session.progressiveAnalysis.enabled) {
+                            top.wsdx233.r2droid.util.ProgressiveAnalysis.LEVEL
+                        } else analysisLevel,
                         ownsBinaryCopy = plan.ownsBinary,
                         writeCacheEnabled = session.writeCacheEnabled
                     )

@@ -339,6 +339,7 @@
     <string name="search_relocations_hint">Поиск по релокациям...</string>
     <string name="search_strings_hint">Поиск по строкам...</string>
     <string name="search_functions_hint">Поиск по функциям...</string>
+    <string name="function_candidate">Не изучено</string>
 
     <!-- Global Search -->
     <string name="proj_tab_search">Поиск</string>
@@ -615,6 +616,14 @@
     <string name="analysis_target_file">Целевой файл</string>
     <string name="analysis_level_title">Уровень анализа</string>
     <string name="analysis_level_none">Нет</string>
+    <string name="analysis_none_desc">Без автоматического анализа</string>
+    <string name="analysis_level_progressive">Поэтапный анализ</string>
+    <string name="analysis_progressive_desc">Анализ функций по запросу и фоновый поиск ссылок</string>
+    <string name="analysis_progressive_estimate">Без анализа при открытии</string>
+    <string name="progressive_run_full">Полный анализ (aaa)</string>
+    <string name="progressive_running">Идёт анализ (aaa)…</string>
+    <string name="progressive_failed">Ошибка полного анализа</string>
+    <string name="progressive_xref_warning">При поэтапном анализе некоторые ссылки могут быть пропущены.</string>
     <string name="analysis_level_auto">Авто (aaa)</string>
     <string name="analysis_level_experimental">Эксперимент. (aaaa)</string>
     <string name="analysis_level_custom">Свой</string>

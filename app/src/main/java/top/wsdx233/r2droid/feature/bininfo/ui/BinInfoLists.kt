@@ -577,10 +577,12 @@ fun FunctionList(
 @Composable
 fun FunctionItem(func: FunctionInfo, actions: ListItemActions) {
     val accent = MaterialTheme.colorScheme.primary
+    val candidateLabel = if (func.nbbs == FunctionEntity.CANDIDATE) stringResource(R.string.function_candidate) else null
     UnifiedListItemWrapper(
         title = func.name,
         address = func.addr,
-        fullText = "Function: ${func.name}, Addr: 0x${func.addr.toULong().toString(16)}, Size: ${func.size}, BBs: ${func.nbbs}, Signature: ${func.signature}",
+        fullText = if (candidateLabel != null) "${func.name}, 0x${func.addr.toULong().toString(16)}, $candidateLabel"
+            else "Function: ${func.name}, Addr: 0x${func.addr.toULong().toString(16)}, Size: ${func.size}, BBs: ${func.nbbs}, Signature: ${func.signature}",
         actions = actions,
         shape = RoundedCornerShape(12.dp),
         elevation = 1.dp
@@ -603,8 +605,8 @@ fun FunctionItem(func: FunctionInfo, actions: ListItemActions) {
                         overflow = TextOverflow.Ellipsis
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        InfoTag("sz:${func.size}")
-                        InfoTag("bbs:${func.nbbs}")
+                        if (candidateLabel == null || func.size > 0) InfoTag("sz:${func.size}")
+                        InfoTag(candidateLabel ?: "bbs:${func.nbbs}")
                     }
                     if (func.signature.isNotEmpty()) {
                         Text(

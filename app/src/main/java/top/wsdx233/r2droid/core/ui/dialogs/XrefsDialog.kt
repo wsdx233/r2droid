@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -36,7 +37,9 @@ import top.wsdx233.r2droid.ui.theme.LocalAppFont
 @Composable
 fun XrefsDialog(
     xrefsData: XrefsData,
+    isLoading: Boolean,
     targetAddress: Long,
+    showProgressiveWarning: Boolean,
     onDismiss: () -> Unit,
     onJump: (Long) -> Unit
 ) {
@@ -58,12 +61,16 @@ fun XrefsDialog(
             }
         },
         text = {
-            if (hasNoRefs) {
+            if (isLoading || hasNoRefs) {
                 Box(
                     modifier = Modifier.fillMaxWidth().height(100.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(stringResource(R.string.xrefs_no_found), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (isLoading) {
+                        CircularProgressIndicator()
+                    } else {
+                        Text(stringResource(R.string.xrefs_no_found), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             } else {
                 Row(
@@ -190,11 +197,24 @@ fun XrefsDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.xrefs_close))
-            }
+            XrefsDialogFooter(showProgressiveWarning, stringResource(R.string.xrefs_close), onDismiss)
         }
     )
+}
+
+@Composable
+internal fun XrefsDialogFooter(showProgressiveWarning: Boolean, closeLabel: String, onDismiss: () -> Unit) {
+    Column(horizontalAlignment = Alignment.End) {
+        if (showProgressiveWarning) {
+            Text(
+                text = stringResource(R.string.progressive_xref_warning),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        TextButton(onClick = onDismiss) { Text(closeLabel) }
+    }
 }
 
 /**

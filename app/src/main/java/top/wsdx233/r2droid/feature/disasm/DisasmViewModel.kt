@@ -244,6 +244,7 @@ class DisasmViewModel @Inject constructor(
 
     // Xrefs State
     private val _xrefsState = MutableStateFlow(XrefsState())
+    private var xrefsJob: Job? = null
     val xrefsState: StateFlow<XrefsState> = _xrefsState.asStateFlow()
 
     // Function Info State
@@ -383,6 +384,11 @@ class DisasmViewModel @Inject constructor(
         val pipe = active?.pipe
         if (pipe === observedDebugPipe) return
         observedDebugPipe = pipe
+        xrefsJob?.cancel()
+        _xrefsState.value = XrefsState()
+        _functionInfoState.value = FunctionInfoState()
+        _functionVariablesState.value = FunctionVariablesState()
+        _functionXrefsState.value = FunctionXrefsState()
 
         val session = debugSession
         // Native launch and GDB attach can intentionally reopen the same drawer entry in -d mode.
@@ -1373,15 +1379,29 @@ class DisasmViewModel @Inject constructor(
             targetAddress = addr
         )
         
-        viewModelScope.launch {
+        xrefsJob?.cancel()
+        xrefsJob = viewModelScope.launch {
+            val session = R2PipeManager.activeSession() ?: return@launch
+            session.progressiveAnalysis.scanReferences(session.cachedSections)
+            if (session.pipe !== R2PipeManager.activeSessionPipe) return@launch
             val result = disasmRepository.getXrefs(addr)
+            currentCoroutineContext().ensureActive()
+            if (session.pipe !== R2PipeManager.activeSessionPipe) return@launch
             val xrefsData = result.getOrElse { XrefsData() }
             _xrefsState.value = _xrefsState.value.copy(isLoading = false, data = xrefsData)
         }
     }
     
     fun dismissXrefs() {
+        xrefsJob?.cancel()
         _xrefsState.value = _xrefsState.value.copy(visible = false)
+    }
+
+    private suspend fun prepareFunction(address: Long, references: Boolean = false): Boolean {
+        val session = R2PipeManager.activeSession() ?: return false
+        session.progressiveAnalysis.ensureFunction(address)
+        if (references) session.progressiveAnalysis.scanReferences(session.cachedSections)
+        return session.pipe === R2PipeManager.activeSessionPipe
     }
 
     // === Multi-select Operations ===
@@ -1393,6 +1413,7 @@ class DisasmViewModel @Inject constructor(
             return
         }
         viewModelScope.launch {
+            if (!prepareFunction(state.startAddr)) return@launch
             val cmd = "afij @ ${top.wsdx233.r2droid.util.R2Sanitizer.formatHexAddress(state.startAddr)}"
             android.util.Log.d("DisasmMS", "extendToFunction: cmd=$cmd")
             val output = R2PipeManager.executeJson(cmd).getOrDefault("[]")
@@ -1483,7 +1504,8 @@ class DisasmViewModel @Inject constructor(
 
     private fun analyzeFunction(addr: Long) {
         viewModelScope.launch {
-            disasmRepository.analyzeFunction(addr)
+            val pipe = R2PipeManager.activeSessionPipe ?: return@launch
+            if (disasmRepository.analyzeFunction(addr).isFailure || pipe !== R2PipeManager.activeSessionPipe) return@launch
             resetAndScrollTo(addr)
             _dataModifiedEvent.value = System.currentTimeMillis()
         }
@@ -1492,6 +1514,7 @@ class DisasmViewModel @Inject constructor(
     private fun fetchFunctionInfo(addr: Long) {
         _functionInfoState.value = FunctionInfoState(visible = true, isLoading = true, targetAddress = addr)
         viewModelScope.launch {
+            if (!prepareFunction(addr)) return@launch
             val detail = disasmRepository.getFunctionDetail(addr).getOrNull()
             val ccs = disasmRepository.getAvailableCallingConventions().getOrDefault(emptyList())
             val typeSuggestions = disasmRepository.getAvailableTypeSuggestions()
@@ -1567,7 +1590,9 @@ class DisasmViewModel @Inject constructor(
     private fun fetchFunctionXrefs(addr: Long) {
         _functionXrefsState.value = FunctionXrefsState(visible = true, isLoading = true, targetAddress = addr)
         viewModelScope.launch {
+            if (!prepareFunction(addr, references = true)) return@launch
             val result = disasmRepository.getFunctionXrefs(addr)
+            if (_functionXrefsState.value.targetAddress != addr) return@launch
             _functionXrefsState.value = _functionXrefsState.value.copy(
                 isLoading = false, data = result.getOrDefault(emptyList())
             )
@@ -1581,6 +1606,7 @@ class DisasmViewModel @Inject constructor(
     private fun fetchFunctionVariables(addr: Long) {
         _functionVariablesState.value = FunctionVariablesState(visible = true, isLoading = true, targetAddress = addr)
         viewModelScope.launch {
+            if (!prepareFunction(addr)) return@launch
             val result = disasmRepository.getFunctionVariables(addr)
             val suggestions = disasmRepository.getAvailableTypeSuggestions()
                 .getOrDefault(top.wsdx233.r2droid.feature.types.data.LocalTypesSnapshot.COMMON_C_TYPES)

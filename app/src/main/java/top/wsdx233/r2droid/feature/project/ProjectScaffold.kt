@@ -174,6 +174,7 @@ import top.wsdx233.r2droid.feature.plugin.PluginPageRenderer
 import top.wsdx233.r2droid.feature.plugin.PluginProjectActionDescriptor
 import top.wsdx233.r2droid.feature.plugin.PluginRuntime
 import top.wsdx233.r2droid.feature.plugin.PluginScreenTabDescriptor
+import top.wsdx233.r2droid.util.ProgressiveAnalysis.Status
 import top.wsdx233.r2droid.util.R2PipeManager
 
 enum class MainCategory(@StringRes val titleRes: Int, val icon: ImageVector) {
@@ -427,6 +428,13 @@ fun ProjectScaffold(
         addAll(pluginDetailTabs.map { -1 })
     }
     val sessions by R2PipeManager.sessions.collectAsState()
+    val progressiveAnalysisStatus = sessions[sessionId]
+        ?.takeIf { projectPipe == null || it.pipe === projectPipe }
+        ?.progressiveAnalysis
+        ?.takeIf { it.enabled }
+        ?.status
+        ?.collectAsState()?.value
+    val showProgressiveXrefWarning = progressiveAnalysisStatus != null && progressiveAnalysisStatus != Status.Complete
     val cacheSession = sessions[sessionId]?.takeIf { it.writeCacheEnabled }
     val baseProjectTabs = buildList {
         add(R.string.proj_tab_settings)
@@ -1280,7 +1288,9 @@ fun ProjectScaffold(
             if (xrefsState.visible) {
                 XrefsDialog(
                     xrefsData = xrefsState.data,
+                    isLoading = xrefsState.isLoading,
                     targetAddress = xrefsState.targetAddress,
+                    showProgressiveWarning = showProgressiveXrefWarning,
                     onDismiss = { disasmViewModel.onEvent(DisasmEvent.DismissXrefs) },
                     onJump = { addr ->
                         selectBuiltinCategory(MainCategory.Detail)
@@ -1353,6 +1363,7 @@ fun ProjectScaffold(
                     xrefs = functionXrefsState.data,
                     isLoading = functionXrefsState.isLoading,
                     targetAddress = functionXrefsState.targetAddress,
+                    showProgressiveWarning = showProgressiveXrefWarning,
                     onDismiss = { disasmViewModel.onEvent(DisasmEvent.DismissFunctionXrefs) },
                     onJump = { addr ->
                         selectBuiltinCategory(MainCategory.Detail)
@@ -1512,7 +1523,7 @@ fun ProjectScaffold(
                     if (selectedPluginNavigation == null && selectedCategory == MainCategory.Project && selectedProjectTabIndex == 2) {
                         LogList(logs, onClearLogs = { viewModel.onEvent(ProjectEvent.ClearLogs) })
                     } else if (selectedPluginNavigation == null && selectedCategory == MainCategory.Project && selectedProjectTabIndex == 0) {
-                        ProjectSettingsScreen(viewModel, r2fridaViewModel, onReconnect)
+                        ProjectSettingsScreen(viewModel, r2fridaViewModel, progressiveAnalysisStatus, onReconnect)
                     } else {
                         ProjectErrorStateView(
                             errorMessage = state.message,
@@ -1607,7 +1618,9 @@ fun ProjectScaffold(
                         MainCategory.Project -> {
                             val logs by viewModel.logs.collectAsState()
                             when {
-                                selectedProjectTabIndex == 0 -> ProjectSettingsScreen(viewModel, r2fridaViewModel, onReconnect)
+                                selectedProjectTabIndex == 0 -> ProjectSettingsScreen(
+                                    viewModel, r2fridaViewModel, progressiveAnalysisStatus, onReconnect
+                                )
                                 selectedProjectTabIndex == 1 -> CommandScreen(
                                     command = cmdInput,
                                     onCommandChange = { cmdInput = it },

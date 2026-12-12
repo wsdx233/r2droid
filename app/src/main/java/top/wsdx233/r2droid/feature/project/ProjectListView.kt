@@ -90,7 +90,7 @@ fun ProjectListView(
         listItemActions.copy(functionActions = disasmViewModel.functionMenuActions())
     }
 
-    androidx.compose.runtime.LaunchedEffect(tabIndex, tabIndex == 8 && state.functions == null) {
+    androidx.compose.runtime.LaunchedEffect(state.sessionToken, tabIndex, tabIndex == 8 && state.functions == null) {
         when (tabIndex) {
             2 -> viewModel.onEvent(ProjectEvent.LoadSections())
             3 -> viewModel.onEvent(ProjectEvent.LoadSymbols())

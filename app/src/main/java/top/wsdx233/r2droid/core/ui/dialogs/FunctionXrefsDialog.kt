@@ -23,7 +23,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,6 +40,7 @@ fun FunctionXrefsDialog(
     xrefs: List<FunctionXref>,
     isLoading: Boolean,
     targetAddress: Long,
+    showProgressiveWarning: Boolean,
     onDismiss: () -> Unit,
     onJump: (Long) -> Unit
 ) {
@@ -84,9 +84,7 @@ fun FunctionXrefsDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.func_close))
-            }
+            XrefsDialogFooter(showProgressiveWarning, stringResource(R.string.func_close), onDismiss)
         }
     )
 }

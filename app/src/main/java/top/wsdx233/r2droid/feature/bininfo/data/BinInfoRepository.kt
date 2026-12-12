@@ -11,8 +11,10 @@ import org.radare.r2pipe.kotlin.R2PipeSession
 import top.wsdx233.r2droid.core.data.db.*
 import top.wsdx233.r2droid.core.data.model.*
 import top.wsdx233.r2droid.core.data.source.R2DataSource
+import top.wsdx233.r2droid.util.ProgressiveAnalysis
 import top.wsdx233.r2droid.util.R2PipeManager
 import top.wsdx233.r2droid.util.R2Sanitizer
+import top.wsdx233.r2droid.feature.disasm.data.DisasmAddressLayout
 import java.io.InputStreamReader
 import java.lang.ref.WeakReference
 
@@ -61,6 +63,63 @@ private fun JsonReader.nextSectionNumber(): Long? {
     val raw = nextString().trim()
     return if (raw.startsWith("0x", ignoreCase = true)) raw.drop(2).toULongOrNull(16)?.toLong()
     else raw.toLongOrNull() ?: raw.toULongOrNull()?.toLong()
+}
+
+private fun candidate(address: Long, name: String, size: Long = 0L) =
+    FunctionEntity(address, name, size, FunctionEntity.CANDIDATE, "")
+
+internal fun callCandidates(output: String): List<FunctionEntity> {
+    val seen = HashSet<Long>()
+    return buildList {
+        for (line in output.lineSequence()) {
+            if (!line.startsWith("axC 0x")) continue
+            val end = line.indexOf(' ', 6)
+            if (end < 0) continue
+            val addr = line.substring(6, end).toULongOrNull(16)?.toLong() ?: continue
+            if (addr != -1L && seen.add(addr)) add(candidate(addr, "fcn.${addr.toULong().toString(16)}"))
+        }
+    }
+}
+
+internal suspend fun JsonReader.readCandidates(
+    virtual: Boolean, insert: suspend (List<FunctionEntity>) -> Unit
+) {
+    val batch = ArrayList<FunctionEntity>(1024)
+    beginArray()
+    while (hasNext()) {
+        beginObject()
+        var address: Long? = null
+        var type = ""
+        var name = ""
+        var size = 0L
+        var imported = false
+        while (hasNext()) {
+            when (nextName()) {
+                "type" -> type = nextSafeString()
+                "name" -> name = nextSafeString()
+                "vaddr" -> if (virtual) address = nextSectionNumber() else skipValue()
+                "paddr" -> if (!virtual) address = nextSectionNumber() else skipValue()
+                "size" -> size = nextSafeAddr()
+                "is_imported" -> imported = when (peek()) {
+                    JsonToken.BOOLEAN -> nextBoolean()
+                    else -> nextSafeString().let { it == "1" || it.equals("true", true) }
+                }
+                else -> skipValue()
+            }
+        }
+        endObject()
+        val addr = address ?: continue
+        if (addr == -1L || imported) continue
+        if (!type.equals("FUNC", true) && !type.equals("IFUNC", true)) continue
+        batch.add(candidate(addr, name.ifBlank { "fcn.${addr.toULong().toString(16)}" }, size))
+        if (batch.size == 1024) {
+            insert(batch)
+            batch.clear()
+        }
+    }
+    endArray()
+    check(peek() == JsonToken.END_DOCUMENT) { "Unexpected data after function candidates" }
+    if (batch.isNotEmpty()) insert(batch)
 }
 
 class BinInfoRepository @Inject constructor(
@@ -409,13 +468,14 @@ class BinInfoRepository @Inject constructor(
     }
 
     suspend fun syncFunctionsToDb(
-        session: R2PipeManager.R2Session? = R2PipeManager.activeSession()
+        session: R2PipeManager.R2Session? = R2PipeManager.activeSession(),
+        preserveCandidates: Boolean = false
     ): Result<Unit> = functionSyncMutex.withLock {
         val activeSession = session ?: return@withLock Result.failure(IllegalStateException("No active session"))
         R2PipeManager.executeStream(activeSession, "aflj") { inputStream ->
             database.withTransaction {
                 check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during functions sync" }
-                functionDao.clearAll()
+                if (preserveCandidates) functionDao.clearAnalyzed() else functionDao.clearAll()
                 JsonReader(InputStreamReader(inputStream, "UTF-8")).use { reader ->
                     reader.isLenient = true
                     val buffer = mutableListOf<FunctionEntity>()
@@ -449,6 +509,52 @@ class BinInfoRepository @Inject constructor(
                     }
                 }
             }
+        }
+    }
+
+    // Release the function sync lock before scanning so local analysis can refresh the list.
+    internal suspend fun addFunctionCandidates(
+        session: R2PipeManager.R2Session,
+        info: BinInfo?,
+        sections: suspend () -> List<Section>
+    ) {
+        val analysis = session.progressiveAnalysis
+        fun current() = R2PipeManager.activeSessionPipe === session.pipe &&
+            analysis.status.value != ProgressiveAnalysis.Status.Complete
+        if (!analysis.enabled || !current()) return
+        val virtual = DisasmAddressLayout.parseIoVa(
+            R2PipeManager.execute(session, "e io.va", markDirty = false).getOrNull()
+        ) != false
+        suspend fun insert(rows: List<FunctionEntity>) {
+            if (rows.isEmpty()) return
+            database.withTransaction {
+                if (current()) functionDao.insertCandidates(rows)
+            }
+        }
+        functionSyncMutex.withLock {
+            if (!current()) return
+            R2PipeManager.executeStream(session, "isj") { stream ->
+                JsonReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
+                    reader.isLenient = true
+                    reader.readCandidates(virtual) { insert(it) }
+                }
+            }.onFailure { android.util.Log.w("BinInfoRepository", "Function symbol discovery failed", it) }
+            if (!current()) return
+            val entries = buildList {
+                info?.mainAddr?.let {
+                    val addr = if (virtual) it.vaddr else it.paddr
+                    if (addr != 0L && addr != -1L) add(candidate(addr, "main"))
+                }
+                info?.entryPoints?.forEachIndexed { i, entry ->
+                    val addr = if (virtual) entry.vAddr else entry.pAddr
+                    if (addr != -1L) add(candidate(addr, "entry$i"))
+                }
+            }
+            insert(entries)
+        }
+        analysis.scanCallTargets(sections(), virtual) { output ->
+            val rows = callCandidates(output)
+            functionSyncMutex.withLock { insert(rows) }
         }
     }
 

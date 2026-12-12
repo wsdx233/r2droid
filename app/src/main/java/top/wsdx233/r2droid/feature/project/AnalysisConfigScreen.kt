@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Speed
@@ -60,6 +61,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import top.wsdx233.r2droid.core.data.prefs.SettingsManager
 import top.wsdx233.r2droid.R
+import top.wsdx233.r2droid.util.ProgressiveAnalysis
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToLong
 
@@ -165,10 +167,17 @@ fun AnalysisConfigScreen(
             Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
                 AnalysisConfigLevelCard(
                     title = stringResource(R.string.analysis_level_none),
-                    desc = stringResource(R.string.proj_analysis_aa_desc),
+                    desc = stringResource(R.string.analysis_none_desc),
                     icon = Icons.Default.Block,
                     selected = selectedLevel == "none",
                     onClick = { selectedLevel = "none" }
+                )
+                AnalysisConfigLevelCard(
+                    title = stringResource(R.string.analysis_level_progressive),
+                    desc = stringResource(R.string.analysis_progressive_desc),
+                    icon = Icons.Default.Layers,
+                    selected = selectedLevel == ProgressiveAnalysis.LEVEL,
+                    onClick = { selectedLevel = ProgressiveAnalysis.LEVEL }
                 )
                 AnalysisConfigLevelCard(
                     title = stringResource(R.string.proj_analysis_aa),
@@ -253,6 +262,7 @@ fun AnalysisConfigScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 val estimateText = when {
+                    selectedLevel == ProgressiveAnalysis.LEVEL -> stringResource(R.string.analysis_progressive_estimate)
                     benchmarking -> stringResource(R.string.analysis_estimated_time_benchmarking)
                     estimateSeconds == null -> stringResource(R.string.analysis_estimated_time_unavailable)
                     estimateSeconds == 0L -> stringResource(R.string.analysis_estimated_time_none)
@@ -495,7 +505,7 @@ private fun estimateAnalysisSeconds(
 ): Long? {
     val cmd = (if (selectedLevel == "custom") customCmd.trim() else selectedLevel).lowercase()
     if (cmd.isBlank()) return null
-    if (cmd == "none") return 0L
+    if (cmd == "none" || cmd == ProgressiveAnalysis.LEVEL) return 0L
     if (fileSizeBytes <= 0L || benchmarkScore <= 0f) return null
 
     val complexityFactor = when {

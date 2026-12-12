@@ -20,10 +20,29 @@ import top.wsdx233.r2droid.R
 import top.wsdx233.r2droid.core.data.prefs.SettingsManager
 import top.wsdx233.r2droid.feature.disasm.data.SessionAddressLayout
 import java.io.File
+import java.io.FilterInputStream
 import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+
+/** Closing a partial stdio frame kills r2. Finish it under the session lock even on cancellation. */
+internal class StdioResponseStream(source: InputStream) : FilterInputStream(source) {
+    private var closed = false
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        try {
+            if (read() != -1) {
+                val discard = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (read(discard) != -1) { /* drain to the frame delimiter */ }
+            }
+        } finally {
+            super.close()
+        }
+    }
+}
 
 /**
  * R2PipeManager
@@ -62,7 +81,13 @@ object R2PipeManager {
         @Volatile var isDirtyAfterSave: Boolean = false,
         @Volatile internal var cachedSections: List<top.wsdx233.r2droid.core.data.model.Section>? = null,
         internal val disasmLayout: SessionAddressLayout = SessionAddressLayout()
-    )
+    ) {
+        internal val progressiveAnalysis = ProgressiveAnalysis { command, dirty ->
+            withSessionTransaction(this, R2PipeManager.sessionId, command, dirty, checkDiagnostics = false) {
+                it(command)
+            }
+        }
+    }
 
     // The app shares pipe identity across viewers, not an unchecked command capability. Only
     // manager entry points may use the raw transport; they serialize on the session mutex.
@@ -961,7 +986,9 @@ object R2PipeManager {
 
     internal suspend fun <T> executeStream(session: R2Session, cmd: String, block: suspend (InputStream) -> T): Result<T> =
         withSessionCommand(session, cmd, markDirty = true, lease = null, render = { "Stream completed" }) {
-            pipeCmdStream(session, cmd).use { block(it) }
+            val response = pipeCmdStream(session, cmd)
+            val stream = if (session.isHttpMode) response else StdioResponseStream(response)
+            stream.use { block(it) }
         }
 
     suspend fun <T> executeStream(cmd: String, block: suspend (InputStream) -> T): Result<T> {
@@ -988,8 +1015,10 @@ object R2PipeManager {
      */
     fun interrupt() {
         val transport = synchronized(sessionsLock) {
-            activeSession()?.takeIf { it.isConnected.get() }?.managedPipe?.transport
-        } ?: return
+            val session = activeSession()?.takeIf { it.isConnected.get() } ?: return
+            session.progressiveAnalysis.interrupt()
+            session.managedPipe.transport
+        }
         transport.interrupt()
     }
 

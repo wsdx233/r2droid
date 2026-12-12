@@ -47,12 +47,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import top.wsdx233.r2droid.R
+import top.wsdx233.r2droid.util.ProgressiveAnalysis.Status
 import top.wsdx233.r2droid.util.R2PipeManager
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AnalysisBottomSheet(
+internal fun AnalysisBottomSheet(
     onDismiss: () -> Unit,
+    progressiveAnalysisStatus: Status?,
+    onRunFullAnalysis: () -> Unit,
     onAnalysisComplete: (() -> Unit)? = null
 ) {
     var selected by remember { mutableStateOf("aaa") }
@@ -109,7 +112,8 @@ fun AnalysisBottomSheet(
 
             Spacer(modifier = Modifier.height(32.dp))
 
-            if (isRunning) {
+            val fullAnalysisRunning = progressiveAnalysisStatus == Status.Running
+            if (isRunning || fullAnalysisRunning) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally
@@ -117,7 +121,7 @@ fun AnalysisBottomSheet(
                     CircularProgressIndicator()
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = stringResource(R.string.proj_analysis_running),
+                        text = stringResource(if (fullAnalysisRunning) R.string.progressive_running else R.string.proj_analysis_running),
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Spacer(modifier = Modifier.height(4.dp))
@@ -138,6 +142,11 @@ fun AnalysisBottomSheet(
                     Spacer(modifier = Modifier.width(8.dp))
                     val scope = androidx.compose.runtime.rememberCoroutineScope()
                     Button(onClick = {
+                        if (selected == "aaa" && (progressiveAnalysisStatus == Status.Pending || progressiveAnalysisStatus == Status.Failed)) {
+                            onRunFullAnalysis()
+                            onDismiss()
+                            return@Button
+                        }
                         isRunning = true
                         val cmd = selected
                         val appContext = context.applicationContext

@@ -16,6 +16,7 @@ import top.wsdx233.r2droid.core.data.model.Xref
 import top.wsdx233.r2droid.core.data.model.XrefWithDisasm
 import top.wsdx233.r2droid.core.data.model.XrefsData
 import top.wsdx233.r2droid.core.data.source.R2DataSource
+import top.wsdx233.r2droid.util.ProgressiveAnalysis
 import top.wsdx233.r2droid.util.R2PipeManager
 import top.wsdx233.r2droid.util.R2Sanitizer
 import top.wsdx233.r2droid.util.optUnsignedLong
@@ -188,7 +189,11 @@ class DisasmRepository @Inject constructor(private val r2DataSource: R2DataSourc
     // === Function Operations ===
 
     suspend fun analyzeFunction(addr: Long): Result<String> {
-        return r2DataSource.execute("af @ ${addr.toHexAddr()}")
+        val hex = addr.toHexAddr()
+        val command = if (R2PipeManager.activeSession()?.progressiveAnalysis?.enabled == true) {
+            ProgressiveAnalysis.localFunctionCommand(hex)
+        } else "af @ $hex"
+        return r2DataSource.execute(command)
     }
 
     suspend fun getFunctionDetail(addr: Long): Result<FunctionDetailInfo?> {
