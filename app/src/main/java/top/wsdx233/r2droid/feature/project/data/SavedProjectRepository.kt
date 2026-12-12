@@ -8,6 +8,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.update
+import top.wsdx233.r2droid.R
+import top.wsdx233.r2droid.core.data.model.ProjectMode
+import top.wsdx233.r2droid.core.data.model.RestoreFallback
+import top.wsdx233.r2droid.core.data.model.RestoreMetrics
 import org.json.JSONArray
 import org.json.JSONObject
 import top.wsdx233.r2droid.core.data.model.SavedProject
@@ -82,6 +87,98 @@ class SavedProjectRepository @Inject constructor(@ApplicationContext private val
             writeAtomically(scriptFile) { writeProjectReplay(replay.bufferedReader(), it, fd, formats) }
         }
 
+    private fun supportsIndex(session: R2PipeManager.R2Session, project: SavedProject) =
+        session.supportsProjectDatabase && !project.writeCacheEnabled && File(project.binaryPath).isFile
+
+    private fun openIndex(
+        project: SavedProject, source: File, command: (String) -> String
+    ): AnalysisIndex? {
+        val version = command("?V").trim().takeIf { it.isNotEmpty() } ?: return null
+        return AnalysisIndex.open(context, File(project.binaryPath), File(project.scriptPath), source, version,
+            project.localCheckpoint)
+    }
+
+    private fun indexSave(session: R2PipeManager.R2Session, project: SavedProject, command: (String) -> String) {
+        val attached = session.currentProjectId == project.id && session.projectPath == project.binaryPath
+        if (attached) {
+            session.replay = null
+            session.analysisIndex?.close()
+            session.analysisIndex = null
+        }
+        if (project.projectMode == ProjectMode.SCRIPT || !supportsIndex(session, project)) {
+            AnalysisIndex.delete(context, File(project.scriptPath))
+            return
+        }
+        try {
+            val index = openIndex(project, File(project.scriptPath), command) ?: return
+            try {
+                if (attached) session.analysisIndex = index
+                session.progressiveAnalysis.carryProgress(index)
+                index.saveSnapshot(command)
+            } finally {
+                if (!attached) index.close()
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(TAG, "Project saved without acceleration", e)
+        }
+    }
+
+    internal suspend fun restore(session: R2PipeManager.R2Session, prepared: PreparedProjectReplay) =
+        R2PipeManager.analysisTransaction(session) { command ->
+            val started = System.nanoTime()
+            val source = prepared.prepared.file
+            require(source.absolutePath.none { it == '\n' || it == '\r' || it == '\u0000' })
+            check(session.projectPath == prepared.project.binaryPath)
+            val project = prepared.project
+            session.projectMode.value = project.projectMode
+            val indexed = project.projectMode != ProjectMode.SCRIPT && supportsIndex(session, project)
+            val required = project.localCheckpoint.isNotEmpty()
+            val index = if (indexed || required) openIndex(project, source, command) else null
+            val indexMs = (System.nanoTime() - started) / 1_000_000
+            check(!required || index != null) { context.getString(R.string.project_fast_data_missing) }
+            var reason = when {
+                project.projectMode == ProjectMode.SCRIPT -> null
+                !indexed -> RestoreFallback.UNSUPPORTED
+                index == null -> RestoreFallback.INDEX_UNAVAILABLE
+                else -> null
+            }
+            if (indexed && index != null) {
+                try {
+                    val replay = index.restore(command)
+                    session.analysisIndex = index
+                    session.progressiveAnalysis.startReplay(replay)
+                    if (index.snapshotRejected) reason = RestoreFallback.SNAPSHOT_INVALID
+                } catch (e: Exception) {
+                    if (e is CancellationException) { index.close(); throw e }
+                    reason = RestoreFallback.REPLAY_FAILED
+                    Log.w(TAG, "Falling back to complete project replay", e)
+                }
+            }
+            if (session.replay == null) {
+                index.use {
+                    command("'. ${source.absolutePath}")
+                    // A local checkpoint may be newer than PS. Never silently discard it when
+                    // switching modes or recovering from a failed acceleration attempt.
+                    if (it != null) SessionReplay(it, false, scriptBase = true).mergeCheckpoint(command)
+                }
+            }
+            val ready = System.nanoTime()
+            val replay = session.replay
+            val metrics = RestoreMetrics(
+                mode = if (replay == null) ProjectMode.SCRIPT else project.projectMode, indexMs = indexMs,
+                bootstrapMs = if (replay != null) index!!.bootstrapMs else (ready - started) / 1_000_000 - indexMs,
+                snapshotMs = index?.snapshotMs ?: 0L, foregroundMs = (ready - started) / 1_000_000,
+                snapshotLoaded = replay?.nativeRefs == true, quickCheck = index?.quickCheck == true,
+                fallback = reason, backgroundMs = if (replay?.active == true) null else 0L
+            )
+            session.restoreMetrics.value = metrics
+            replay?.onComplete = {
+                session.restoreMetrics.update { it?.copy(backgroundMs = (System.nanoTime() - ready) / 1_000_000) }
+            }
+            Unit
+        }
+
     /**
      * Save current analysis as a new project.
      * Snapshot the open binary and its analysis under the same session lock.
@@ -135,7 +232,9 @@ class SavedProjectRepository @Inject constructor(@ApplicationContext private val
                 val script = File(projectDir, SCRIPT_FILENAME)
                 val (arch, binType) = getFileInfo(session)
 
-                R2PipeManager.exportProjectReplay(session) { replay, fd, formats ->
+                R2PipeManager.exportProjectReplay(session, afterSave = { project: SavedProject, command ->
+                    indexSave(session, project, command)
+                }) { replay, fd, formats ->
                     writeAtomically(script) { writeProjectReplay(replay.bufferedReader(), it, fd, formats) }
                     // Hold the pipe mutex through the snapshot so no queued r2 write can slip
                     // between the analysis dump and the copy of the bytes on disk.
@@ -159,13 +258,14 @@ class SavedProjectRepository @Inject constructor(@ApplicationContext private val
                             top.wsdx233.r2droid.util.ProgressiveAnalysis.LEVEL
                         } else analysisLevel,
                         ownsBinaryCopy = plan.ownsBinary,
-                        writeCacheEnabled = session.writeCacheEnabled
+                        writeCacheEnabled = session.writeCacheEnabled,
+                        projectMode = if (session.supportsProjectDatabase) session.projectMode.value else ProjectMode.SCRIPT
                     )
                     writeProject(root, project, knownProjects)
                     published = true
                     if (plan.attachToSession) R2PipeManager.recordProjectSave(session, project.id, binaryPath)
-                    ProjectSave(plan.attachToSession, project.writeCacheEnabled)
-                }.getOrThrow().let { Result.success(it) }
+                    project
+                }.getOrThrow().let { Result.success(ProjectSave(plan.attachToSession, it.writeCacheEnabled)) }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 Log.e(TAG, "Failed to save project", e)
@@ -180,7 +280,11 @@ class SavedProjectRepository @Inject constructor(@ApplicationContext private val
     /**
      * Update existing project with current analysis
      */
-    suspend fun updateProject(session: R2PipeManager.R2Session, projectId: String): Result<SavedProject> =
+    suspend fun updateProject(
+        session: R2PipeManager.R2Session,
+        projectId: String,
+        newMode: ProjectMode? = null
+    ): Result<SavedProject> =
         withContext(Dispatchers.IO) {
             projectFilesMutex.withLock {
                 try {
@@ -192,19 +296,42 @@ class SavedProjectRepository @Inject constructor(@ApplicationContext private val
                     check(session.currentProjectId == projectId && project.binaryPath == binaryPath) {
                         "Current file doesn't match project binary"
                     }
+                    val mode = newMode ?: session.projectMode.value
+                    if (newMode != null && mode != ProjectMode.SCRIPT) {
+                        check(supportsIndex(session, project)) { context.getString(R.string.project_mode_database_unavailable) }
+                    }
                     val scriptFile = File(project.scriptPath)
-                    R2PipeManager.exportProjectReplay(session) { replay, fd, formats ->
+                    R2PipeManager.exportProjectReplay(session, afterSave = { updated: SavedProject, command ->
+                        indexSave(session, updated, command)
+                    }, checkpoint = {
+                        val index = session.analysisIndex
+                        if (mode != ProjectMode.FAST || index == null || !index.reliable ||
+                            !supportsIndex(session, project)) null else {
+                            val key = index.checkpointId()
+                            if (key.isEmpty()) null else {
+                                // Keep the last full snapshot. SessionReplay reads newer edges from
+                                // SQLite; rebuilding it here would run a whole-project prj save
+                                // while holding the same pipe the scanner and UI need.
+                                val updated = project.copy(
+                                    lastModified = System.currentTimeMillis(), localCheckpoint = key, projectMode = mode
+                                )
+                                writeProject(root, updated, knownProjects)
+                                R2PipeManager.recordProjectSave(session, projectId, project.binaryPath)
+                                updated
+                            }
+                        }
+                    }) { replay, fd, formats ->
                         updateProjectScriptWithLegacyBackup(scriptFile) { target ->
                             writeAtomically(target) { writeProjectReplay(replay.bufferedReader(), it, fd, formats) }
                         }
                         val updated = project.copy(
                             lastModified = System.currentTimeMillis(),
-                            writeCacheEnabled = session.writeCacheEnabled
+                            writeCacheEnabled = session.writeCacheEnabled, localCheckpoint = "", projectMode = mode
                         )
                         writeProject(root, updated, knownProjects)
                         R2PipeManager.recordProjectSave(session, projectId, project.binaryPath)
                         updated
-                    }
+                    }.onSuccess { session.projectMode.value = it.projectMode }
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     Log.e(TAG, "Failed to update project", e)
@@ -244,6 +371,7 @@ class SavedProjectRepository @Inject constructor(@ApplicationContext private val
                 // Commit removal from the index before touching files. A legacy project or an
                 // open descriptor may still use a file inside this directory. Keep its path intact.
                 writeIndexAtomically(root, JSONArray(remaining.map { it.toJson() }))
+                AnalysisIndex.delete(context, File(project.scriptPath))
                 if (canDeleteProjectDirectory(projectDir, protectedPaths)) projectDir.deleteRecursively()
                 if (project.ownsBinaryCopy && !canContain(projectDir, binary) &&
                     isOwnedStorage(root, binary) && protectedPaths.none { sameBinary(it, binary) }
@@ -326,28 +454,6 @@ class SavedProjectRepository @Inject constructor(@ApplicationContext private val
             }
         }
 
-    /**
-     * Prepare a replay script (direct for normalized scripts, temporary filtered copy for legacy
-     * scripts), run [block], and clean up any temporary file afterwards.
-     */
-    internal suspend fun <T> withReplayScript(
-        projectId: String,
-        block: suspend (replayScript: File, report: ProjectReplayReport, project: SavedProject) -> T
-    ): Result<T> = withContext(Dispatchers.IO) {
-        val preparedProject = prepareReplayScript(projectId).getOrElse {
-            return@withContext Result.failure(it)
-        }
-        val (project, prepared) = preparedProject
-        try {
-            Result.success(block(prepared.file, prepared.report, project))
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            Log.e(TAG, "Failed to replay project script", e)
-            Result.failure(e)
-        } finally {
-            prepared.cleanup()
-        }
-    }
 
     /** Returns true if an original legacy project script (either untouched or backed up) is available. */
     suspend fun hasOriginalLegacyScript(projectId: String): Boolean = withContext(Dispatchers.IO) {

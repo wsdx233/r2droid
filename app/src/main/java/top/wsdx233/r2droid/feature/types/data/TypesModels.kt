@@ -416,6 +416,46 @@ object TypesJsonParser {
         return "'td $normalized"
     }
 
+    /** Native `tc` emits declarations, not one declaration per line: member terminators are nested. */
+    internal fun splitExportedDeclarations(source: String): Set<String> {
+        val clean = stripLineComments(source)
+        return buildSet {
+            var start = 0
+            var depth = 0
+            var quote = '\u0000'
+            var escaped = false
+            var blockComment = false
+            var i = 0
+            while (i < clean.length) {
+                val char = clean[i]
+                val next = clean.getOrNull(i + 1)
+                if (blockComment) {
+                    if (char == '*' && next == '/') {
+                        blockComment = false
+                        i++
+                    }
+                } else if (quote != '\u0000') {
+                    if (!escaped && char == quote) quote = '\u0000'
+                    escaped = !escaped && char == '\\'
+                } else when (char) {
+                    '/', '"', '\'' -> if (char != '/') quote = char else if (next == '*') {
+                        blockComment = true
+                        i++
+                    }
+                    '{' -> depth++
+                    '}' -> depth--
+                    ';' -> if (depth == 0) {
+                        val declaration = clean.substring(start, i + 1).trim()
+                        if (declaration != ";") add(buildTdCommand(declaration).removePrefix("'td "))
+                        start = i + 1
+                    }
+                }
+                i++
+            }
+            check(clean.substring(start).isBlank()) { "Radare2 did not export complete C type declarations." }
+        }
+    }
+
     private fun stripLineComments(code: String): String {
         val sb = StringBuilder(code.length)
         var i = 0

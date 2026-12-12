@@ -5,6 +5,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import top.wsdx233.r2droid.feature.project.data.ProjectEdit
+import top.wsdx233.r2droid.feature.project.data.ProjectEdit.Kind
 
 private const val BOOKMARK_SPACE = "r2droid.bookmarks"
 private const val BOOKMARK_PREFIX = "r2droid.bookmark."
@@ -29,48 +31,63 @@ internal suspend fun AnnotationSession.namesAt(address: Long): List<String> =
 
 internal suspend fun AnnotationSession.setName(address: Long, oldName: String?, name: String) {
     val newName = name.trim()
-    require(isValidAnnotationName(newName)) { "Invalid flag name." }
+    edit(if (oldName == null) "Add name" else "Rename flag") { command, journal ->
+        applyFlagName(command, address, oldName, newName)
+        if (oldName != newName) journal.record(ProjectEdit(Kind.FLAG_NAME, address, newName, oldName.orEmpty()))
+    }
+}
+
+internal fun applyFlagName(command: (String) -> String, address: Long, oldName: String?, newName: String) {
+    require(address != -1L && newName == newName.trim() && isValidAnnotationName(newName)) { "Invalid flag name or address." }
     require(oldName == null || flagNamePattern.matches(oldName)) { "Invalid original flag name." }
-    transaction(if (oldName == null) "Add name" else "Rename flag", markDirty = true) { command ->
-        // r2 searches its global name table, even when a different flagspace is selected.
-        val flags = readFlags(command)
-        if (oldName != null) {
-            val flag = flags.firstOrNull { it.name == oldName && it.address == address }
-            check(flag != null && (!flag.hasBookmarkMarker || readBookmarks(command).none { it.name == oldName })) {
-                "The original flag is no longer at ${annotationAddress(address)}."
-            }
+    // r2 searches its global name table, even when a different flagspace is selected.
+    val flags = readFlags(command)
+    val target = flags.firstOrNull { it.name == newName }
+    val original = oldName?.let { old -> flags.firstOrNull { it.name == old } }
+    if (target?.address == address && (oldName == newName || original == null)) return
+    if (oldName != null) {
+        check(original != null && original.address == address && (!original.hasBookmarkMarker || readBookmarks(command).none { it.name == oldName })) {
+            "The original flag is no longer at ${annotationAddress(address)}."
         }
-        if (oldName != newName) {
-            check(flags.none { it.name == newName }) { "A flag named $newName already exists." }
-            if (oldName == null) createFlag(command, address, newName)
-            else command("fr $oldName $newName")
-            check(readFlags(command).any { it.name == newName && it.address == address }) {
-                "r2 did not set the flag at ${annotationAddress(address)}."
-            }
-        }
+    }
+    check(target == null) { "A flag named $newName already exists." }
+    if (oldName == null) createFlag(command, address, newName)
+    else command("fr $oldName $newName")
+    check(readFlags(command).any { it.name == newName && it.address == address }) {
+        "r2 did not set the flag at ${annotationAddress(address)}."
     }
 }
 
 internal suspend fun AnnotationSession.toggleBookmark(address: Long): Boolean =
-    transaction("Toggle bookmark", markDirty = true) { command ->
-        val name = bookmarkName(address)
-        val existing = readFlags(command).firstOrNull { it.name == name }
-        if (existing == null) {
-            createFlag(command, address, name, bookmark = true)
-            check(readBookmarks(command).any { it.name == name }) {
-                "r2 did not set the bookmark at ${annotationAddress(address)}."
-            }
-            true
-        } else {
-            check(existing.hasBookmarkMarker && readBookmarks(command).any { it.name == name }) {
-                "An unrelated flag already uses the bookmark name $name."
-            }
-            // f- takes one exact name; removing by address could delete some other flag.
-            command("f-$name")
-            check(readFlags(command).none { it.name == name }) { "r2 did not remove the bookmark." }
-            false
-        }
+    edit("Toggle bookmark") { command, journal ->
+        val next = !bookmarkExists(command, address)
+        applyBookmark(command, address, next, exists = !next)
+        journal.record(ProjectEdit(Kind.BOOKMARK, address, next.toString()))
+        next
     }
+
+internal fun applyBookmark(command: (String) -> String, address: Long, enabled: Boolean, exists: Boolean = bookmarkExists(command, address)) {
+    require(address != -1L) { "This address is reserved by radare2." }
+    val name = bookmarkName(address)
+    if (enabled == exists) return
+    if (enabled) {
+        createFlag(command, address, name, bookmark = true)
+        check(bookmarkExists(command, address)) { "r2 did not set the bookmark at ${annotationAddress(address)}." }
+    } else {
+        // f- takes one exact name; removing by address could delete some other flag.
+        command("f-$name")
+        check(!bookmarkExists(command, address)) { "r2 did not remove the bookmark." }
+    }
+}
+
+private fun bookmarkExists(command: (String) -> String, address: Long): Boolean {
+    val name = bookmarkName(address)
+    val existing = readFlags(command).firstOrNull { it.name == name } ?: return false
+    check(existing.hasBookmarkMarker && readBookmarks(command).any { it.name == name }) {
+        "An unrelated flag already uses the bookmark name $name."
+    }
+    return true
+}
 
 internal suspend fun AnnotationSession.listBookmarks(): List<AnnotationRow> =
     transaction("List bookmarks", markDirty = false) { command ->

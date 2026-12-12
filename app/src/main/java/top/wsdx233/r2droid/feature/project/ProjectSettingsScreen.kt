@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Science
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -40,6 +41,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -78,7 +80,10 @@ internal fun ProjectSettingsScreen(
     val reconnectState by viewModel.reconnectState.collectAsState()
     val staticProjectLoadState by r2fridaViewModel.staticProjectLoadState.collectAsState()
     val fridaMappings by r2fridaViewModel.mappings.collectAsState()
-    val isFridaSession = R2PipeManager.isR2FridaSession
+    val sessions by R2PipeManager.sessions.collectAsState()
+    val activeSessionId by R2PipeManager.activeSessionId.collectAsState()
+    val session = activeSessionId?.let(sessions::get)
+    val isFridaSession = session?.isFridaSession == true
     var showSaveDialog by remember { mutableStateOf(false) }
     var showSaveAsDialog by remember { mutableStateOf(false) }
     var showLoadStaticProjectDialog by remember { mutableStateOf(false) }
@@ -308,6 +313,18 @@ internal fun ProjectSettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.6f)
                     )
+                }
+
+                if (session != null && !isFridaSession) {
+                    HorizontalDivider()
+                    key(session.pipe) {
+                        ProjectModeDetails(
+                            session = session,
+                            saving = saveState is SaveProjectState.Saving,
+                            reconnecting = reconnectState is ReconnectState.Reconnecting,
+                            onModeChange = { viewModel.changeProjectMode(session, it) }
+                        )
+                    }
                 }
             }
         }

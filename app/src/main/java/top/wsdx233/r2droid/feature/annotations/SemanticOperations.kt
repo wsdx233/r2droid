@@ -6,9 +6,11 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import top.wsdx233.r2droid.feature.project.data.ProjectEdit
+import top.wsdx233.r2droid.feature.project.data.ProjectEdit.Kind
 
-private val definitionName = Regex("[^\\s;@~|`'\"<>\\$()#\\u0000-\\u001f\\u007f]{1,256}")
-private val inlineStructFormat = Regex("[^;@~|`'\"<>\\$()#\\r\\n\\u0000-\\u001f\\u007f]{1,4096}")
+private val definitionName = Regex("[\\p{L}\\p{N}_.:\\-]{1,256}")
+private val inlineStructFormat = Regex("[^;@~|`'\"<>\\$()#!&\\\\\\r\\n\\u0000-\\u001f\\u007f]{1,4096}")
 private val formatDeclaration = Regex("'pf\\.${definitionName.pattern} ${inlineStructFormat.pattern}")
 private val unsignedDecimal = Regex("[0-9]+")
 private val unsignedHex = Regex("0[xX][0-9A-Fa-f]+")
@@ -21,6 +23,30 @@ internal fun isValidDefinitionName(name: String): Boolean = definitionName.match
 internal suspend fun AnnotationSession.applySemantic(action: AnnotationAction, address: Long, argument: String) {
     val at = address.toULong()
     require(at != ULong.MAX_VALUE) { "This address is reserved by radare2." }
+    when (action) {
+        AnnotationAction.DELETE_FUNCTION, AnnotationAction.RESIZE_FUNCTION -> edit(action.name, address) { command, journal ->
+            val (start, _) = lookupFunctionBounds(command, at)
+            if (action == AnnotationAction.DELETE_FUNCTION) {
+                require(argument.isBlank()) { "This action does not take an argument." }
+                val edit = ProjectEdit(Kind.FUNCTION_DELETE, start.toLong())
+                command(edit.literalCommand())
+                journal.record(edit)
+            } else {
+                val end = requireAddress(argument.trim(), "Enter an exclusive function end address in hexadecimal or decimal.")
+                val size = resizeAnnotatedFunction(command, start.toLong(), end.toLong())
+                journal.record(ProjectEdit(Kind.FUNCTION_RESIZE, start.toLong(), end.toString()), size = size)
+            }
+        }
+        else -> edit(action.name) { command, journal ->
+            applyAddressAnnotation(action, address, argument, command)
+            journal.record(ProjectEdit(Kind.ANNOTATION, address, action.name, argument.trim()))
+        }
+    }
+}
+
+internal fun applyAddressAnnotation(action: AnnotationAction, address: Long, argument: String, command: (String) -> String) {
+    val at = address.toULong()
+    require(at != ULong.MAX_VALUE) { "This address is reserved by radare2." }
     val seek = at.hexAddress()
     require(argument.none(Char::isISOControl)) { "Annotation input cannot contain control characters." }
     val input = argument.trim()
@@ -30,11 +56,11 @@ internal suspend fun AnnotationSession.applySemantic(action: AnnotationAction, a
         else -> require(input.isEmpty()) { "This action does not take an argument." }
     }
     when (action) {
-        AnnotationAction.CODE -> transaction(action.name, markDirty = true) { command ->
+        AnnotationAction.CODE -> {
             // r2's internal Cc type has no CLI setter: absent display metadata means normal code decoding.
             displayMetadata.forEach { command("$it- @ $seek") }
         }
-        AnnotationAction.UNDEFINE -> transaction(action.name, markDirty = true) { command ->
+        AnnotationAction.UNDEFINE -> {
             command("C- 1 @ $seek") // C- also clears comments at this address; confirm in the editor.
             command("ahi- @ $seek")
             command("ahie- @ $seek")
@@ -49,9 +75,7 @@ internal suspend fun AnnotationSession.applySemantic(action: AnnotationAction, a
                 else -> 8
             }
             checkRange(at, size)
-            transaction(action.name, markDirty = true) { command ->
-                setDisplayMetadata(command, "Cd", seek, "Cd $size @ $seek")
-            }
+            setDisplayMetadata(command, "Cd", seek, "Cd $size @ $seek")
         }
         AnnotationAction.STRING -> {
             val size = if (input.isEmpty()) null else {
@@ -61,19 +85,15 @@ internal suspend fun AnnotationSession.applySemantic(action: AnnotationAction, a
                 }
                 length.toInt().also { checkRange(at, it) }
             }
-            transaction(action.name, markDirty = true) { command ->
-                val set = if (size != null) "Cs $size @ $seek" else "Cs @ $seek"
-                setDisplayMetadata(command, "Cs", seek, set)
-            }
+            val set = if (size != null) "Cs $size @ $seek" else "Cs @ $seek"
+            setDisplayMetadata(command, "Cs", seek, set)
         }
         AnnotationAction.STRUCT -> {
             require(definitionName.matches(input)) { "Choose a loaded struct or named format." }
-            transaction(action.name, markDirty = true) { command ->
-                val (size, format) = resolveStruct(command, input)
-                checkRange(at, size)
-                // Cf silently clamps its size to the current block size; !size scopes it to this command.
-                setDisplayMetadata(command, "Cf", seek, "Cf $size $format @ $seek!$size")
-            }
+            val (size, format) = resolveStruct(command, input)
+            checkRange(at, size)
+            // Cf silently clamps its size to the current block size; !size scopes it to this command.
+            setDisplayMetadata(command, "Cf", seek, "Cf $size $format @ $seek!$size")
         }
         AnnotationAction.HEX, AnnotationAction.DEC, AnnotationAction.BIN, AnnotationAction.CHAR -> {
             val base = when (action) {
@@ -82,62 +102,43 @@ internal suspend fun AnnotationSession.applySemantic(action: AnnotationAction, a
                 AnnotationAction.BIN -> 2
                 else -> 1 // r2's ASCII character renderer
             }
-            transaction(action.name, markDirty = true) { command ->
-                command("ahi0 $base @ $seek")
-                command("ahie- @ $seek") // Enum substitutions otherwise take precedence over the base.
-                command("ahp- @ $seek")
-                Unit
-            }
+            command("ahi0 $base @ $seek")
+            command("ahie- @ $seek") // Enum substitutions otherwise take precedence over the base.
+            command("ahp- @ $seek")
         }
         AnnotationAction.OFFSET -> {
             val target = requireAddress(input, "Enter an offset address in hexadecimal or decimal.")
             // ahi o is octal. ahp stores the referenced address in the instruction's pointer hint.
-            transaction(action.name, markDirty = true) { command ->
-                command("ahp ${target.hexAddress()} @ $seek")
-                command("ahi- @ $seek")
-                command("ahie- @ $seek")
-                Unit
-            }
+            command("ahp ${target.hexAddress()} @ $seek")
+            command("ahi- @ $seek")
+            command("ahie- @ $seek")
         }
         AnnotationAction.ENUM -> {
             require(definitionName.matches(input)) { "Choose a loaded enum." }
-            transaction(action.name, markDirty = true) { command ->
-                check(input in enumNames(command)) { "The selected enum is no longer loaded." }
-                command("ahie $input 0 @ $seek")
-                command("ahi- @ $seek")
-                command("ahp- @ $seek")
-                Unit
-            }
-        }
-        AnnotationAction.DELETE_FUNCTION -> transaction(action.name, markDirty = true) { command ->
-            val (start, _) = lookupFunctionBounds(command, at)
-            // Explicit address avoids the bare af- branch, which also deletes flags at the seek.
-            command("af- ${start.hexAddress()}")
-            Unit
-        }
-        AnnotationAction.RESIZE_FUNCTION -> {
-            val end = requireAddress(input, "Enter an exclusive function end address in hexadecimal or decimal.")
-            val verification = transaction(action.name, markDirty = true) { command ->
-                val (start, previousEnd) = lookupFunctionBounds(command, at)
-                require(end > start && end - start <= Int.MAX_VALUE.toULong()) {
-                    "The end must be after the function start ${start.hexAddress()} and within ${Int.MAX_VALUE} bytes of it."
-                }
-                if (end == previousEnd) return@transaction Result.success(Unit)
-                // afu uses the first function containing its seek and analyzes anew if it finds none.
-                lookupFunctionBounds(command, start, requireUniqueEntry = true)
-                command("afu ${end.hexAddress()} @ ${start.hexAddress()}")
-                // Fail only if r2 did not change the function bounds at all; allow instruction-boundary alignment.
-                runCatching {
-                    val (_, actualEnd) = lookupFunctionBounds(command, start, requireUniqueEntry = true)
-                    check(actualEnd != previousEnd) {
-                        "Radare2 could not resize the function to ${end.hexAddress()} (actual end: ${actualEnd.hexAddress()})."
-                    }
-                }
-            }
-            verification.getOrThrow()
+            check(input in enumNames(command)) { "The selected enum is no longer loaded." }
+            command("ahie $input 0 @ $seek")
+            command("ahi- @ $seek")
+            command("ahp- @ $seek")
         }
         else -> error("$action is not a semantic annotation action.")
     }
+}
+
+internal fun resizeAnnotatedFunction(command: (String) -> String, entry: Long, endAddress: Long): Long {
+    val start = entry.toULong()
+    val end = endAddress.toULong()
+    require(end != ULong.MAX_VALUE && end > start && end - start <= Int.MAX_VALUE.toULong()) {
+        "The end must be after the function start ${start.hexAddress()} and within ${Int.MAX_VALUE} bytes of it."
+    }
+    // afu uses the first function containing its seek and analyzes anew if it finds none.
+    val (_, previousEnd) = lookupFunctionBounds(command, start, requireUniqueEntry = true)
+    if (end == previousEnd) return (end - start).toLong()
+    command("afu ${end.hexAddress()} @ ${start.hexAddress()}")
+    val (_, actualEnd) = lookupFunctionBounds(command, start, requireUniqueEntry = true)
+    check(actualEnd != previousEnd) {
+        "Radare2 could not resize the function to ${end.hexAddress()} (actual end: ${actualEnd.hexAddress()})."
+    }
+    return (actualEnd - start).toLong()
 }
 
 internal suspend fun AnnotationSession.semanticChoices(action: AnnotationAction): List<String> = when (action) {
@@ -149,7 +150,7 @@ internal suspend fun AnnotationSession.semanticChoices(action: AnnotationAction)
 }
 
 internal suspend fun AnnotationSession.functionBounds(address: Long): Pair<Long, Long> =
-    transaction("Read function bounds", markDirty = false) { command ->
+    readFunction("Read function bounds", address) { command ->
         val (start, end) = lookupFunctionBounds(command, address.toULong())
         start.toLong() to end.toLong()
     }

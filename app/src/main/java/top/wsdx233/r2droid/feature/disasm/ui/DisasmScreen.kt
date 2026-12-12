@@ -399,6 +399,7 @@ fun DisassemblyViewer(
                                     showMenu = false
                                     val capturedOpcode = instr.opcode
                                     if (type == "comment") {
+                                        modifySession = R2PipeManager.activeSession() ?: return@edit
                                         modifyType = type
                                         modifyInitialValue = null
                                         showModifyDialog = true
@@ -640,14 +641,11 @@ fun DisassemblyViewer(
                         modifyInitialValue = result.getOrDefault("").trim()
                     }
                     "comment" -> {
+                        val pipe = modifySession?.pipe ?: return@LaunchedEffect
+                        val target = R2PipeManager.captureActiveTarget(pipe) ?: return@LaunchedEffect
                         val addrHex = "0x${menuTargetAddress!!.toULong().toString(16)}"
-                        val result = top.wsdx233.r2droid.util.R2PipeManager.execute("CC. @ $addrHex")
-                        val raw = result.getOrDefault("").trim()
-                        modifyInitialValue = if (raw.startsWith("base64:")) {
-                            try {
-                                String(android.util.Base64.decode(raw.removePrefix("base64:"), android.util.Base64.DEFAULT), Charsets.UTF_8)
-                            } catch (_: Exception) { raw }
-                        } else raw
+                        val result = target.execute("CC. @ $addrHex", markDirty = false)
+                        if (target.isCurrent()) modifyInitialValue = result.getOrDefault("").removeSuffix("\n")
                     }
                 }
             }
@@ -670,7 +668,12 @@ fun DisassemblyViewer(
                     onConfirm = { value ->
                         val address = menuTargetAddress!!
                         if (modifyType == "comment") {
-                            viewModel.onEvent(DisasmEvent.WriteComment(address, value))
+                            val target = modifySession?.pipe?.let { R2PipeManager.captureActiveTarget(it) }
+                            if (target != null) coroutineScope.launch {
+                                viewModel.writeComment(target, address, value).exceptionOrNull()?.let {
+                                    if (target.isCurrent()) android.widget.Toast.makeText(context, it.message, android.widget.Toast.LENGTH_LONG).show()
+                                }
+                            }
                         } else {
                             modifySession?.let { session ->
                                 when (modifyType) {

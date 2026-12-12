@@ -8,77 +8,88 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import top.wsdx233.r2droid.core.data.model.Section
+import top.wsdx233.r2droid.feature.project.data.AnalysisRef
 
 class ProgressiveAnalysisTest {
     private val sections = listOf(
         Section("data", 100, 100, "rw-", 0, 0),
-        Section("code", 65548, 90000, "r-x", 0x5000, 0x1000)
+        Section("code", 16396, 90000, "r-x", 0x5000, 0x1000)
     )
+
+    private fun engine(command: (String) -> String) = ProgressiveAnalysis { block ->
+        Result.success(block(command))
+    }
+
+    private suspend fun ProgressiveAnalysis.scan() = work(sections, { true }, { false }, { _, _ -> }, {})
 
     @Test fun disabledSessionsDoNothingAndExistingFunctionsArePreserved() = runTest {
         val commands = mutableListOf<String>()
-        val analysis = ProgressiveAnalysis { command, _ ->
+        val analysis = engine { command ->
             commands += command
-            Result.success(if (command == "afij @ 0x24") "[{\"addr\":32}]" else "[]")
+            if (command == "afij @ 0x24") "[{\"addr\":32}]" else "[]"
         }
         analysis.ensureFunction(32)
-        analysis.scanReferences(sections)
+        analysis.scan()
         analysis.runFull { error("unexpected full analysis") }
         assertTrue(commands.isEmpty())
         analysis.enabled = true
         analysis.ensureFunction(32)
         analysis.ensureFunction(36)
-        assertEquals(listOf("afij @ 0x20", "af @ 0x20 @e:anal.depth=1", "afij @ 0x24"), commands)
+        assertEquals(listOf("af @ 0x20 @e:anal.depth=1"), commands.filter { it.startsWith("af ") })
     }
 
-    @Test fun concurrentQueriesShareOneScanWithoutScanningPaddingOrData() = runTest {
-        val scans = mutableListOf<String>()
-        val analysis = ProgressiveAnalysis { command, _ ->
-            if (command.startsWith("aar")) scans += command
-            Result.success("true\n")
+    @Test fun onePassFindsCallsAndAddsOnlyValidatedReferences() = runTest {
+        val commands = mutableListOf<String>()
+        val analysis = engine { cmd ->
+            commands += cmd
+            when {
+                cmd == "e io.va" -> "true"
+                cmd.startsWith("aar* 16384") -> "axC 0x5200 0x5000\naxd 0x60 0x5004\naxC 0x20 0x5008;!invalid\naxC 0x5400 0x10"
+                cmd.startsWith("afij") -> "[]"
+                else -> ""
+            }
         }.apply { enabled = true }
-        val job = launch { analysis.scanReferences(sections, background = true) }
-        val query = launch { analysis.scanReferences(sections) }
+        val job = launch { analysis.scan() }
+        analysis.scan()
         job.join()
-        query.join()
-        assertEquals(listOf("aar 65536 @ 0x5000", "aar 12 @ 0x15000"), scans)
-        assertFalse(analysis.needsReferences)
+        assertEquals(2, commands.count { it.startsWith("aar") })
+        assertEquals(2L, analysis.progress.value.references)
+        assertTrue(commands.contains("axC 0x5200 0x5000;axd 0x60 0x5004"))
+        assertFalse(commands.any { it.contains("invalid") })
+        assertEquals(listOf("af @ 0x5200 @e:anal.depth=1"), commands.filter { it.startsWith("af ") })
+        assertEquals(16396, analysis.progress.value.scannedBytes)
+        assertEquals(AnalysisPhase.Complete, analysis.progress.value.phase)
+        assertEquals(-2L, AnalysisRef.parse("axC 0xfffffffffffffffe 0x10")?.target)
     }
 
-    @Test fun resumesInterruptedPhysicalScanAtUnfinishedChunk() = runTest {
+    @Test fun interruptedPhysicalScanResumesAtUnfinishedChunkAndForegroundDoesNotWait() = runTest {
         val scans = mutableListOf<String>()
+        val paused = CompletableDeferred<Unit>()
         lateinit var analysis: ProgressiveAnalysis
-        analysis = ProgressiveAnalysis { command, _ ->
+        analysis = engine { command ->
             if (command.startsWith("aar")) {
                 scans += command
-                if (scans.size == 2) analysis.interrupt()
+                if (scans.size == 2) {
+                    analysis.interrupt()
+                    paused.complete(Unit)
+                }
             }
-            Result.success("false")
+            if (command == "e io.va") "false" else "[]"
         }.apply { enabled = true }
-        analysis.scanReferences(sections)
-        assertTrue(analysis.needsReferences)
-        analysis.scanReferences(sections)
-        assertEquals(listOf("aar 65536 @ 0x1000", "aar 12 @ 0x11000", "aar 12 @ 0x11000"), scans)
-    }
-
-    @Test fun candidateScanPublishesBeforeNextChunkAndStopsOnInterrupt() = runTest {
-        val commands = mutableListOf<String>()
-        val analysis = ProgressiveAnalysis { command, _ ->
-            commands += command
-            Result.success("axC 0x6000 0x5000")
-        }.apply { enabled = true }
-        val results = mutableListOf<String>()
-        analysis.scanCallTargets(sections, virtual = true) {
-            results += it
-            analysis.interrupt()
-        }
-        assertEquals(listOf("axC 0x6000 0x5000"), results)
-        assertEquals(listOf("aar* 32768 @ 0x5000 @e:anal.strings=false~^axC"), commands)
-        assertTrue(analysis.needsReferences)
+        val job = launch { analysis.scan() }
+        paused.await()
+        analysis.ensureFunction(0x1050)
+        assertTrue(analysis.progress.value.paused)
+        assertEquals(16384L, analysis.progress.value.scannedBytes)
+        analysis.setPaused(false)
+        job.join()
+        assertEquals(3, scans.size)
+        assertEquals(scans[1], scans[2])
+        assertTrue(scans[2].contains("12 @ 0x5000"))
     }
 
     @Test fun interruptedFullPassIsRetryableAndSuccessfulPassStopsFurtherWork() = runTest {
-        val analysis = ProgressiveAnalysis { cmd, _ -> error("unexpected $cmd") }.apply { enabled = true }
+        val analysis = engine { cmd -> error("unexpected $cmd") }.apply { enabled = true }
         val started = CompletableDeferred<Unit>()
         val finish = CompletableDeferred<Unit>()
         val job = launch { analysis.runFull { started.complete(Unit); finish.await() } }
@@ -90,7 +101,7 @@ class ProgressiveAnalysisTest {
         assertEquals(ProgressiveAnalysis.Status.Failed, analysis.status.value)
         analysis.runFull { }
         assertEquals(ProgressiveAnalysis.Status.Complete, analysis.status.value)
-        analysis.scanReferences(sections)
+        analysis.scan()
         analysis.ensureFunction(16)
         analysis.runFull { error("duplicate run") }
     }

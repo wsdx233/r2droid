@@ -470,7 +470,7 @@ fun ProjectScreen(
                         } else {
                             AnalysisConfigScreen(
                                 filePath = state.filePath,
-                                onStartAnalysis = { cmd, writable, writeCacheEnabled, flags, saveAsProject, projectName, copyBinary ->
+                                onStartAnalysis = { cmd, writable, writeCacheEnabled, flags, saveAsProject, projectName, copyBinary, mode ->
                                     viewModel.onEvent(
                                         ProjectEvent.StartAnalysisSession(
                                             cmd = cmd,
@@ -479,7 +479,8 @@ fun ProjectScreen(
                                             flags = flags,
                                             saveAsProject = saveAsProject,
                                             projectName = projectName,
-                                            copyBinary = copyBinary
+                                            copyBinary = copyBinary,
+                                            mode = mode
                                         )
                                     )
                                 }

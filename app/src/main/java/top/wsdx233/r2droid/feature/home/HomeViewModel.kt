@@ -136,9 +136,7 @@ class HomeViewModel : ViewModel() {
         }
     }
 
-    /**
-     * Restore a saved project
-     */
+    /** Resolve the latest saved target before navigating directly to restore. */
     fun onRestoreProject(context: Context, project: SavedProject) {
         if (isOpeningAnyTarget) return
         val appContext = context.applicationContext
@@ -185,10 +183,11 @@ class HomeViewModel : ViewModel() {
                     is RestorePrecheckResult.Ready -> {
                         val prepared = result.project
                         R2PipeManager.pendingFilePath = prepared.binaryPath
-                        R2PipeManager.pendingProjectRestore =
-                            R2PipeManager.PendingProjectRestore(prepared.id, prepared.scriptPath, prepared.writeCacheEnabled)
+                        R2PipeManager.pendingProjectRestore = R2PipeManager.PendingProjectRestore(
+                            projectId = prepared.id,
+                            writeCacheEnabled = prepared.writeCacheEnabled
+                        )
                         R2PipeManager.pendingAutoSaveProject = null
-
                         if (result.needsProotSetup) {
                             _uiEvent.send(HomeUiEvent.ShowMessage(appContext.getString(R.string.proot_setup_required_message)))
                             _uiEvent.send(HomeUiEvent.NavigateToProotSetup)

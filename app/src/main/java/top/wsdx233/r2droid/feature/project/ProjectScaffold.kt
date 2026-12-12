@@ -96,6 +96,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -107,8 +108,11 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.colorResource
@@ -174,6 +178,8 @@ import top.wsdx233.r2droid.feature.plugin.PluginPageRenderer
 import top.wsdx233.r2droid.feature.plugin.PluginProjectActionDescriptor
 import top.wsdx233.r2droid.feature.plugin.PluginRuntime
 import top.wsdx233.r2droid.feature.plugin.PluginScreenTabDescriptor
+import top.wsdx233.r2droid.util.AnalysisPhase
+import top.wsdx233.r2droid.util.ProgressiveAnalysis
 import top.wsdx233.r2droid.util.ProgressiveAnalysis.Status
 import top.wsdx233.r2droid.util.R2PipeManager
 
@@ -428,13 +434,23 @@ fun ProjectScaffold(
         addAll(pluginDetailTabs.map { -1 })
     }
     val sessions by R2PipeManager.sessions.collectAsState()
-    val progressiveAnalysisStatus = sessions[sessionId]
+    val progressiveAnalysis = sessions[sessionId]
         ?.takeIf { projectPipe == null || it.pipe === projectPipe }
         ?.progressiveAnalysis
-        ?.takeIf { it.enabled }
-        ?.status
-        ?.collectAsState()?.value
-    val showProgressiveXrefWarning = progressiveAnalysisStatus != null && progressiveAnalysisStatus != Status.Complete
+    val progressiveProgress = progressiveAnalysis?.let { analysis ->
+        key(analysis) { analysis.progress.collectAsState() }
+    }
+    val progressiveAnalysisStatus = progressiveAnalysis?.takeIf { it.enabled }?.let { analysis ->
+        key(analysis) { analysis.status.collectAsState().value }
+    }
+    val showProgressiveXrefWarning by remember(progressiveProgress, progressiveAnalysisStatus) {
+        derivedStateOf {
+            val progress = progressiveProgress?.value
+            (progress != null && progress.restored < progress.toRestore) ||
+                (progressiveAnalysisStatus != null && progressiveAnalysisStatus != Status.Complete &&
+                    (progress?.phase != AnalysisPhase.Complete || progress.totalBytes == 0L))
+        }
+    }
     val cacheSession = sessions[sessionId]?.takeIf { it.writeCacheEnabled }
     val baseProjectTabs = buildList {
         add(R.string.proj_tab_settings)
@@ -665,6 +681,7 @@ fun ProjectScaffold(
     )
 
     Scaffold(
+        modifier = Modifier.reportAnalysisInteraction(progressiveAnalysis),
         topBar = {
             Column {
             TopAppBar(
@@ -1230,6 +1247,10 @@ fun ProjectScaffold(
                     }
                 }
             )
+
+            if (progressiveAnalysis != null && progressiveProgress != null) {
+                ProgressiveAnalysisStatus(progressiveAnalysis, progressiveProgress)
+            }
 
             AnimatedVisibility(visible = showBusy) {
                 Row(
@@ -1988,6 +2009,39 @@ fun ProjectScaffold(
             onNext = { OnboardingTutorial.next() },
             onSkip = { OnboardingTutorial.skip() }
         )
+    }
+}
+
+private fun Modifier.reportAnalysisInteraction(analysis: ProgressiveAnalysis?): Modifier {
+    if (analysis == null) return this
+    return pointerInput(analysis) {
+        val slop = viewConfiguration.touchSlop
+        awaitPointerEventScope {
+            var displacement = Offset.Zero
+            var dragging = false
+            while (true) {
+                // Observe the same events as the child without claiming its gesture.
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                if (event.type == PointerEventType.Scroll) {
+                    analysis.interact()
+                    continue
+                }
+                val pointer = event.changes.firstOrNull { it.pressed && it.previousPressed }
+                if (pointer == null) {
+                    displacement = Offset.Zero
+                    dragging = false
+                    continue
+                }
+                val delta = pointer.position - pointer.previousPosition
+                if (delta == Offset.Zero) continue
+                if (!dragging) {
+                    displacement += delta
+                    if (displacement.getDistanceSquared() < slop * slop) continue
+                    dragging = true
+                }
+                analysis.interact()
+            }
+        }
     }
 }
 

@@ -4,6 +4,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.radare.r2pipe.kotlin.R2PipeSession
+import top.wsdx233.r2droid.feature.project.data.EditRecorder
+import top.wsdx233.r2droid.feature.project.data.ProjectEdit
+import top.wsdx233.r2droid.feature.project.data.ProjectEdit.Kind
 import top.wsdx233.r2droid.util.R2PipeManager
 import top.wsdx233.r2droid.util.suspendRunCatching
 import java.io.File
@@ -14,9 +17,11 @@ import java.util.UUID
  * Mirrors [top.wsdx233.r2droid.feature.annotations.AnnotationSession] so type operations
  * never accidentally bleed across drawer switches or reconnects, and stay 100% unit-testable.
  */
-interface TypesCommandSession {
+internal interface TypesCommandSession {
     suspend fun <T> transaction(operation: String, markDirty: Boolean, block: ((String) -> String) -> T): T
     suspend fun executeRaw(command: String, markDirty: Boolean = false, includeStderr: Boolean = false): String
+    suspend fun <T> edit(operation: String, block: ((String) -> String, EditRecorder) -> T): T =
+        transaction(operation, true) { block(it, EditRecorder(null)) }
 
     companion object {
         fun capture(expected: R2PipeSession? = null): TypesCommandSession? {
@@ -28,6 +33,11 @@ interface TypesCommandSession {
                     block: ((String) -> String) -> T
                 ): T = target.checkedTransaction(operation, markDirty, block)
 
+                override suspend fun <T> edit(operation: String, block: ((String) -> String, EditRecorder) -> T): T =
+                    target.checkedTransaction(operation, markDirty = true) { command ->
+                        block(command, EditRecorder(target.analysisIndex, target::markDirty))
+                    }
+
                 override suspend fun executeRaw(
                     command: String,
                     markDirty: Boolean,
@@ -38,7 +48,7 @@ interface TypesCommandSession {
     }
 }
 
-object TypesRepository {
+internal object TypesRepository {
 
     private val typeNamePattern = Regex("^[^;@~|`'\"<>\\$()#\\r\\n\\u0000-\\u001f\\u007f]{1,256}$")
     private val deleteTargetPattern = Regex("^[^;@~|`'\"<>\\$()#\\*\\r\\n\\u0000-\\u001f\\u007f]{1,256}$")
@@ -109,9 +119,10 @@ object TypesRepository {
         }
 
         val command = TypesJsonParser.buildTdCommand(trimmed)
-        session.transaction("Define C type", markDirty = true) { cmd ->
-            cmd(command)
-            Unit
+        val edit = ProjectEdit(Kind.TYPE_DEFINE, value = command.removePrefix("'td "))
+        session.edit("Define C type") { cmd, journal ->
+            cmd(if (journal.enabled) edit.literalCommand() else command)
+            journal.record(edit)
         }
     }
 
@@ -121,9 +132,10 @@ object TypesRepository {
         require(cleanPath.none { it == '\n' || it == '\r' || it.isISOControl() }) {
             "Header file path contains invalid characters."
         }
-        session.transaction("Import header file", markDirty = true) { cmd ->
+        session.edit("Import header file") { cmd, journal ->
+            val before = if (journal.enabled) exportedDeclarations(cmd) else emptySet()
             cmd("'to $cleanPath")
-            Unit
+            if (journal.enabled) journal.recordAll(importedDeclarations(cmd, before))
         }
     }
 
@@ -155,10 +167,15 @@ object TypesRepository {
                 TypesJsonParser.buildTdCommand(trimmedNew)
             }
 
-            session.transaction("Edit type $trimmedName", markDirty = true) { cmd ->
-                cmd("t- $trimmedName")
-                try {
-                    cmd(applyCmd)
+            val delete = ProjectEdit(Kind.TYPE_DELETE, value = trimmedName)
+            session.edit("Edit type $trimmedName") { cmd, journal ->
+                val definition = if (tmpFile == null) ProjectEdit(Kind.TYPE_DEFINE, value = applyCmd.removePrefix("'td ")) else null
+                val command = if (definition != null && journal.enabled) definition.literalCommand() else applyCmd
+                cmd(if (journal.enabled) delete.literalCommand() else "t- $trimmedName")
+                val before = try {
+                    val previous = if (definition == null && journal.enabled) exportedDeclarations(cmd) else emptySet()
+                    cmd(command)
+                    previous
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     // Best-effort rollback so syntax errors never destroy an existing type.
@@ -167,6 +184,8 @@ object TypesRepository {
                     }
                     throw e
                 }
+                if (journal.enabled) journal.recordAll(listOf(delete) +
+                    if (definition != null) listOf(definition) else importedDeclarations(cmd, before))
             }
         } finally {
             tmpFile?.let { runCatching { it.delete() } }
@@ -176,9 +195,10 @@ object TypesRepository {
     suspend fun deleteType(session: TypesCommandSession, name: String) {
         val trimmed = name.trim()
         require(deleteTargetPattern.matches(trimmed)) { "Invalid type name." }
-        session.transaction("Delete type $trimmed", markDirty = true) { cmd ->
-            cmd("t- $trimmed")
-            Unit
+        val edit = ProjectEdit(Kind.TYPE_DELETE, value = trimmed)
+        session.edit("Delete type $trimmed") { cmd, journal ->
+            cmd(edit.literalCommand())
+            journal.record(edit)
         }
     }
 
@@ -196,32 +216,34 @@ object TypesRepository {
         val cleanType = typeName.trim()
         require(typeNamePattern.matches(cleanType)) { "Choose a valid type name." }
         val hexAddr = "0x${address.toULong().toString(16)}"
-        val output = session.executeRaw(
-            command = "tl $cleanType = $hexAddr",
-            markDirty = true,
-            includeStderr = true
-        )
-        val lowered = output.lowercase()
-        when {
-            "unknown type" in lowered -> error("Unknown type '$cleanType'. Define or import it first.")
-            "address is invalid" in lowered -> error("Invalid target address $hexAddr.")
-        }
-        // Verify the link actually landed in r2's type database (tolerating pointer whitespace normalization).
-        val normalizedTarget = cleanType.replace(whitespaceRuns, " ").replace(" *", "*")
-        val links = TypesJsonParser.parseTl(session.executeRaw("tl", markDirty = false))
-        check(links.any {
-            it.address == address &&
-                it.typeName.replace(whitespaceRuns, " ").replace(" *", "*") == normalizedTarget
-        }) {
-            "Radare2 could not link '$cleanType' at $hexAddr."
+        val edit = ProjectEdit(Kind.TYPE_LINK, address, cleanType)
+        session.edit("Link type at $hexAddr") { cmd, journal ->
+            val output = try {
+                cmd(edit.literalCommand())
+            } catch (e: IllegalStateException) {
+                val diagnostic = e.message.orEmpty()
+                // Native tl commits the link before attempting function type propagation.
+                if (!diagnostic.endsWith("Cannot find any function here") && !diagnostic.endsWith("Multiple functions found in here")) throw e
+                ""
+            }
+            val lowered = output.lowercase()
+            if ("unknown type" in lowered) error("Unknown type '$cleanType'. Define or import it first.")
+            if ("address is invalid" in lowered) error("Invalid target address $hexAddr.")
+            val normalizedTarget = cleanType.replace(whitespaceRuns, " ").replace(" *", "*")
+            val links = TypesJsonParser.parseTl(cmd("tl"))
+            check(links.any {
+                it.address == address && it.typeName.replace(whitespaceRuns, " ").replace(" *", "*") == normalizedTarget
+            }) { "Radare2 could not link '$cleanType' at $hexAddr." }
+            journal.record(edit)
         }
     }
 
     suspend fun unlinkAddress(session: TypesCommandSession, address: Long) {
         val hexAddr = "0x${address.toULong().toString(16)}"
-        session.transaction("Unlink type at $hexAddr", markDirty = true) { cmd ->
-            cmd("tl- $hexAddr")
-            Unit
+        val edit = ProjectEdit(Kind.TYPE_UNLINK, address)
+        session.edit("Unlink type at $hexAddr") { cmd, journal ->
+            cmd(edit.literalCommand())
+            journal.record(edit)
         }
     }
 
@@ -246,6 +268,16 @@ object TypesRepository {
             session.executeRaw("afcl", markDirty = false)
         }.getOrDefault("")
         return TypesJsonParser.parseAfclFallback(rawList)
+    }
+
+    private fun exportedDeclarations(command: (String) -> String): Set<String> = TypesJsonParser.splitExportedDeclarations(command("tc"))
+
+    private fun importedDeclarations(command: (String) -> String, before: Set<String>): List<ProjectEdit> {
+        val added = exportedDeclarations(command).filterNot(before::contains)
+        if (added.isEmpty()) return emptyList()
+        // Store the resolved declarations, not the header path or its preprocessor directives.
+        // Keep all related declarations together so the same parser sees the complete import.
+        return listOf(ProjectEdit(Kind.TYPE_DEFINE, value = added.joinToString(" ")).also { it.literalCommand() })
     }
 
     private data class RawTypesPayload(

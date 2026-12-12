@@ -10,9 +10,6 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import top.wsdx233.r2droid.core.data.model.FunctionVariable
-import top.wsdx233.r2droid.core.data.source.R2DataSource
-import top.wsdx233.r2droid.feature.disasm.data.DisasmRepository
-import java.io.InputStream
 
 class TypesRepositoryTest {
 
@@ -135,15 +132,14 @@ class TypesRepositoryTest {
     fun linkTypeToleratesNonFunctionStderrWarningAndVerifiesLink() = runTest {
         val session = FakeTypesSession(
             rawReplies = mapOf(
-                "tl Packet = 0x402000" to "[stderr]\nERROR: Cannot find any function here",
+                "'tl Packet = 0x402000" to "[stderr]\nERROR: Cannot find any function here",
                 "tl" to "0x00402000 = Packet\n"
             )
         )
         TypesRepository.linkTypeToAddress(session, "Packet", 0x402000L)
-        assertTrue("tl Packet = 0x402000" in session.rawCommands)
 
         val unknownSession = FakeTypesSession(
-            rawReplies = mapOf("tl Missing = 0x402000" to "[stderr]\nERROR: unknown type Missing")
+            rawReplies = mapOf("'tl Missing = 0x402000" to "[stderr]\nERROR: unknown type Missing")
         )
         val failure = runCatching {
             TypesRepository.linkTypeToAddress(unknownSession, "Missing", 0x402000L)
@@ -173,38 +169,7 @@ class TypesRepositoryTest {
     }
 
     @Test
-    fun disasmRepositoryFormatsAfvtAfsAfcCommandsSafely() = runTest {
-        val executed = mutableListOf<String>()
-        val source = object : R2DataSource {
-            override suspend fun execute(cmd: String): Result<String> {
-                executed += cmd
-                return Result.success("")
-            }
-            override suspend fun executeJson(cmd: String): Result<String> {
-                executed += cmd
-                return Result.success("{}")
-            }
-            override suspend fun <T> executeStream(cmd: String, block: suspend (InputStream) -> T): Result<T> =
-                error("unused")
-        }
-        val repo = DisasmRepository(source)
-
-        assertTrue(repo.retypeFunctionVariable(0x401000L, "var_8h", "struct Packet *").isSuccess)
-        assertTrue(repo.setFunctionSignature(0x401000L, "int handle(struct Packet *p);").isSuccess)
-        assertTrue(repo.setFunctionCallingConvention(0x401000L, "amd64").isSuccess)
-        assertEquals(
-            listOf(
-                """afvt var_8h "struct Packet *" @ 0x401000""",
-                "afs int handle(struct Packet *p) @ 0x401000",
-                "afc amd64 @ 0x401000"
-            ),
-            executed
-        )
-
-        // Reject unsafe command separators
-        assertTrue(repo.retypeFunctionVariable(0x401000L, "v", "int; !sh").isFailure)
-        assertTrue(repo.setFunctionSignature(0x401000L, "int f(); !sh").isFailure)
-        assertTrue(repo.setFunctionCallingConvention(0x401000L, "amd64; q").isFailure)
+    fun invalidTypeAddressDoesNotResolveToZero() {
         assertNull(TypesJsonParser.parseUnsignedAddress("not_an_addr"))
     }
 

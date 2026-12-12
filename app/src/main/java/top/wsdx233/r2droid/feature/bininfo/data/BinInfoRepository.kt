@@ -1,44 +1,39 @@
 package top.wsdx233.r2droid.feature.bininfo.data
 
+import android.database.sqlite.SQLiteDatabase
 import android.util.JsonReader
 import android.util.JsonToken
 import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
-import org.json.JSONObject
 import org.radare.r2pipe.kotlin.R2PipeSession
 import top.wsdx233.r2droid.core.data.db.*
 import top.wsdx233.r2droid.core.data.model.*
 import top.wsdx233.r2droid.core.data.source.R2DataSource
-import top.wsdx233.r2droid.util.ProgressiveAnalysis
 import top.wsdx233.r2droid.util.R2PipeManager
 import top.wsdx233.r2droid.util.R2Sanitizer
-import top.wsdx233.r2droid.feature.disasm.data.DisasmAddressLayout
+import java.io.File
+import top.wsdx233.r2droid.feature.project.data.AnalysisIndex
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.lang.ref.WeakReference
 
 import javax.inject.Inject
 
 /** Read a JSON number that may overflow signed Long (e.g. 0xFFFFFFFFFFFFFFFF from r2) or be null. */
-private fun JsonReader.nextSafeAddr(default: Long = 0L): Long {
-    val token = peek()
-    if (token != JsonToken.NUMBER && token != JsonToken.STRING) {
-        skipValue()
-        return default
-    }
-    val raw = nextString().trim()
-    return if (raw.startsWith("0x", ignoreCase = true)) {
-        raw.drop(2).toULongOrNull(16)?.toLong() ?: default
-    } else {
-        raw.toLongOrNull() ?: raw.toULongOrNull()?.toLong() ?: default
-    }
-}
+private fun JsonReader.nextSafeAddr(default: Long = 0L): Long = nextSectionNumber() ?: default
 
 private fun JsonReader.nextSafeString(default: String = ""): String {
     val token = peek()
     return when (token) {
-        JsonToken.STRING, JsonToken.NUMBER, JsonToken.BOOLEAN -> nextString()
+        JsonToken.STRING, JsonToken.NUMBER -> nextString()
+        JsonToken.BOOLEAN -> nextBoolean().toString()
         else -> {
             skipValue()
             default
@@ -122,6 +117,131 @@ internal suspend fun JsonReader.readCandidates(
     if (batch.isNotEmpty()) insert(batch)
 }
 
+private const val LIST_BATCH_SIZE = 4096
+
+private fun JsonReader.nextImported(): Boolean = when (peek()) {
+    JsonToken.BOOLEAN -> nextBoolean()
+    JsonToken.NUMBER -> nextSafeInt() != 0
+    else -> nextSafeString().let { it == "1" || it.equals("true", ignoreCase = true) }
+}
+
+private suspend inline fun <T> InputStream.readBinList(
+    readRow: (JsonReader) -> T, consume: (T) -> Unit
+) {
+    JsonReader(InputStreamReader(this, Charsets.UTF_8)).use { reader ->
+        reader.isLenient = true
+        reader.beginArray()
+        while (reader.hasNext()) {
+            reader.beginObject()
+            val row = readRow(reader)
+            reader.endObject()
+            consume(row)
+        }
+        reader.endArray()
+        check(reader.peek() == JsonToken.END_DOCUMENT) { "Unexpected data after binary list" }
+    }
+}
+
+private fun readStringRow(reader: JsonReader): StringEntity {
+    var vAddr = 0L; var text = ""; var type = ""; var section = ""
+    while (reader.hasNext()) {
+        when (reader.nextName()) {
+            "vaddr" -> vAddr = reader.nextSafeAddr()
+            "string" -> text = reader.nextSafeString()
+            "type" -> type = reader.nextSafeString()
+            "section" -> section = reader.nextSafeString()
+            else -> reader.skipValue()
+        }
+    }
+    return StringEntity(vAddr = vAddr, string = text, type = type, section = section)
+}
+
+private fun readSectionRow(reader: JsonReader): SectionRecord {
+    var name = ""; var size = 0L; var vSize = 0L; var perm = ""
+    var vAddr: Long? = null; var pAddr: Long? = null; var type = ""; var flags: Long? = null
+    while (reader.hasNext()) {
+        when (reader.nextName()) {
+            "name" -> name = reader.nextSafeString()
+            "size" -> size = reader.nextSafeAddr()
+            "vsize" -> vSize = reader.nextSafeAddr()
+            "perm" -> perm = reader.nextSafeString()
+            "vaddr" -> vAddr = reader.nextSectionNumber()
+            "paddr" -> pAddr = reader.nextSectionNumber()
+            "type" -> type = reader.nextSafeString()
+            "flags" -> flags = reader.nextSectionNumber()
+            else -> reader.skipValue()
+        }
+    }
+    return SectionRecord(name, size, vSize, perm, vAddr, pAddr, type, flags)
+}
+
+private fun readSymbolRow(reader: JsonReader): SymbolEntity {
+    var name = ""; var type = ""; var vAddr = 0L; var pAddr = 0L
+    var isImported = false; var realname: String? = null
+    while (reader.hasNext()) {
+        when (reader.nextName()) {
+            "name" -> name = reader.nextSafeString()
+            "type" -> type = reader.nextSafeString()
+            "vaddr" -> vAddr = reader.nextSafeAddr()
+            "paddr" -> pAddr = reader.nextSafeAddr()
+            "is_imported" -> isImported = reader.nextImported()
+            "realname" -> realname = reader.nextSafeString().ifEmpty { null }
+            else -> reader.skipValue()
+        }
+    }
+    return SymbolEntity(name = name, type = type, vAddr = vAddr, pAddr = pAddr, isImported = isImported, realname = realname)
+}
+
+private fun readImportRow(reader: JsonReader): ImportEntity {
+    var name = ""; var ordinal = 0; var type = ""; var plt = 0L
+    while (reader.hasNext()) {
+        when (reader.nextName()) {
+            "name" -> name = reader.nextSafeString()
+            "ordinal" -> ordinal = reader.nextSafeInt()
+            "type" -> type = reader.nextSafeString()
+            "plt" -> plt = reader.nextSafeAddr()
+            else -> reader.skipValue()
+        }
+    }
+    return ImportEntity(name = name, ordinal = ordinal, type = type, plt = plt)
+}
+
+private fun readRelocationRow(reader: JsonReader): RelocationEntity {
+    var name = ""; var type = ""; var vAddr = 0L; var pAddr = 0L
+    while (reader.hasNext()) {
+        when (reader.nextName()) {
+            "name" -> name = reader.nextSafeString()
+            "type" -> type = reader.nextSafeString()
+            "vaddr" -> vAddr = reader.nextSafeAddr()
+            "paddr" -> pAddr = reader.nextSafeAddr()
+            else -> reader.skipValue()
+        }
+    }
+    return RelocationEntity(name = name, type = type, vAddr = vAddr, pAddr = pAddr)
+}
+
+private class ListCacheUnavailable : Exception()
+
+private fun R2PipeManager.R2Session.listIndex(): AnalysisIndex? =
+    if (writeCacheEnabled || isFridaSession) null else analysisIndex
+
+private inline fun <T : Any> AnalysisIndex.readListCache(crossinline read: (SQLiteDatabase) -> T?): T? =
+    access { Result.success(read(it)) }?.getOrNull()
+
+private fun R2PipeManager.R2Session.requireActiveListSession() {
+    check(R2PipeManager.activeSessionPipe === pipe && isConnected.get()) { "Session changed during binary list sync" }
+}
+
+private suspend inline fun <T> listIo(crossinline block: suspend () -> T): Result<T> = withContext(Dispatchers.IO) {
+    try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+}
+
 class BinInfoRepository @Inject constructor(
     private val r2DataSource: R2DataSource,
     private val database: AppDatabase,
@@ -139,6 +259,7 @@ class BinInfoRepository @Inject constructor(
         val symbolSyncMutex = Mutex()
         val importSyncMutex = Mutex()
         val relocationSyncMutex = Mutex()
+        val exportSyncMutex = Mutex()
         val functionSyncMutex = Mutex()
         var roomSectionOwner: WeakReference<R2PipeSession>? = null
     }
@@ -187,17 +308,30 @@ class BinInfoRepository @Inject constructor(
         }
     }
 
-    suspend fun getExports(): Result<List<ExportInfo>> {
-        return r2DataSource.executeJson("iEj").mapCatching { output ->
-            if (output.isBlank()) return@mapCatching emptyList()
-            val jsonArray = R2Sanitizer.parseJsonArray(output)
-            val list = mutableListOf<ExportInfo>()
-            for (i in 0 until jsonArray.length()) {
-                list.add(ExportInfo.fromJson(jsonArray.getJSONObject(i)))
+    suspend fun getExports(session: R2PipeManager.R2Session, forceRefresh: Boolean = false): Result<List<ExportInfo>> =
+        exportSyncMutex.withLock {
+            listIo {
+                session.requireActiveListSession()
+                val table = ProjectListTables.exports
+                val index = session.listIndex()
+                if (forceRefresh) {
+                    index?.access { table.invalidate(it) }
+                } else {
+                    index?.readListCache { table.readAll(it) }?.let { rows ->
+                        session.requireActiveListSession()
+                        return@listIo rows
+                    }
+                }
+                val output = R2PipeManager.execute(session, "iEj", markDirty = false).getOrThrow()
+                session.requireActiveListSession()
+                if (output.isBlank()) return@listIo emptyList()
+                val json = R2Sanitizer.parseJsonArray(output)
+                val rows = List(json.length()) { ExportInfo.fromJson(json.getJSONObject(it)) }
+                index?.access { table.replace(it, rows) }
+                session.requireActiveListSession()
+                rows
             }
-            list
         }
-    }
 
     suspend fun getRelocations(): Result<List<Relocation>> {
         return r2DataSource.executeJson("irj").mapCatching { output ->
@@ -224,53 +358,17 @@ class BinInfoRepository @Inject constructor(
         }
     }
 
-    /**
-     * 流式同步字符串到 Room 数据库。
-     * 使用 JsonReader 逐条解析，在事务中分批写入，确保异常回滚且不串会话。
-     */
     suspend fun syncStringsToDb(
         useFullRange: Boolean = false,
-        session: R2PipeManager.R2Session? = R2PipeManager.activeSession()
+        session: R2PipeManager.R2Session? = R2PipeManager.activeSession(),
+        forceRefresh: Boolean = false
     ): Result<Unit> = stringSyncMutex.withLock {
-        val activeSession = session ?: return@withLock Result.failure(IllegalStateException("No active session"))
-        val command = if (useFullRange) "izzj" else "izj"
-        R2PipeManager.executeStream(activeSession, command) { inputStream ->
-            database.withTransaction {
-                check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during strings sync" }
-                stringDao.clearAll()
-                JsonReader(InputStreamReader(inputStream, "UTF-8")).use { reader ->
-                    reader.isLenient = true
-                    val buffer = mutableListOf<StringEntity>()
-                    reader.beginArray()
-                    while (reader.hasNext()) {
-                        reader.beginObject()
-                        var vAddr = 0L; var str = ""; var type = ""; var section = ""
-                        while (reader.hasNext()) {
-                            when (reader.nextName()) {
-                                "vaddr" -> vAddr = reader.nextSafeAddr()
-                                "string" -> str = reader.nextSafeString()
-                                "type" -> type = reader.nextSafeString()
-                                "section" -> section = reader.nextSafeString()
-                                else -> reader.skipValue()
-                            }
-                        }
-                        reader.endObject()
-                        buffer.add(StringEntity(vAddr = vAddr, string = str, type = type, section = section))
-                        if (buffer.size >= 10000) {
-                            check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during strings sync" }
-                            stringDao.insertAll(buffer)
-                            buffer.clear()
-                        }
-                    }
-                    reader.endArray()
-                    check(reader.peek() == JsonToken.END_DOCUMENT)
-                    if (buffer.isNotEmpty()) {
-                        check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during strings sync" }
-                        stringDao.insertAll(buffer)
-                    }
-                }
-            }
-        }
+        val active = session ?: return@withLock Result.failure(IllegalStateException("No active session"))
+        val normal = ProjectListTables.strings
+        val full = ProjectListTables.fullRangeStrings
+        syncPagedList(active, if (useFullRange) "izzj" else "izj", if (useFullRange) full else normal,
+            forceRefresh, ::readStringRow, stringDao::clearAll, stringDao::insertAll,
+            alsoInvalidate = if (useFullRange) normal else full)
     }
 
     suspend fun syncSectionsToDb(
@@ -281,201 +379,156 @@ class BinInfoRepository @Inject constructor(
         val writeRoom = R2PipeManager.activeSessionPipe === session.pipe &&
             (forceRefresh || roomSectionOwner?.get() !== session.pipe)
         if (!writeRoom && !captureSnapshot) return@withLock Result.success(emptyList())
-        val result = R2PipeManager.executeStream(session, "iSj") { inputStream ->
-            val entities = if (writeRoom) mutableListOf<SectionEntity>() else null
-            val snapshot = if (captureSnapshot) mutableListOf<Section>() else null
-            JsonReader(InputStreamReader(inputStream, "UTF-8")).use { reader ->
-                reader.isLenient = true
-                reader.beginArray()
-                while (reader.hasNext()) {
-                    reader.beginObject()
-                    var name = ""; var size = 0L; var vSize = 0L; var perm = ""
-                    var vAddr: Long? = null; var pAddr: Long? = null; var type = ""; var flags: Long? = null
-                    while (reader.hasNext()) {
-                        when (reader.nextName()) {
-                            "name" -> name = reader.nextSafeString()
-                            "size" -> size = reader.nextSectionNumber() ?: 0
-                            "vsize" -> vSize = reader.nextSectionNumber() ?: 0
-                            "perm" -> perm = reader.nextSafeString()
-                            "vaddr" -> vAddr = reader.nextSectionNumber()
-                            "paddr" -> pAddr = reader.nextSectionNumber()
-                            "type" -> type = reader.nextSafeString()
-                            "flags" -> flags = reader.nextSectionNumber()
-                            else -> reader.skipValue()
-                        }
-                    }
-                    reader.endObject()
-                    entities?.add(SectionEntity(vAddr = vAddr ?: 0, name = name, size = size, vSize = vSize, perm = perm, pAddr = pAddr ?: 0))
-                    snapshot?.add(Section(name, size, vSize, perm, vAddr ?: -1, pAddr ?: -1, type, flags))
-                }
-                reader.endArray()
-                check(reader.peek() == JsonToken.END_DOCUMENT)
+        listIo {
+            val index = session.listIndex()
+            val table = ProjectListTables.sections
+            val cached = if (forceRefresh) {
+                index?.access { table.invalidate(it) }
+                null
+            } else {
+                index?.readListCache { table.readAll(it) }
             }
-            if (entities != null && R2PipeManager.activeSessionPipe === session.pipe) {
+            val rows = cached ?: R2PipeManager.executeStream(session, "iSj", markDirty = false) { stream ->
+                val live = ArrayList<SectionRecord>()
+                stream.readBinList(::readSectionRow) { live.add(it) }
+                index?.access { table.replace(it, live) }
+                live
+            }.getOrThrow()
+            if (writeRoom && R2PipeManager.activeSessionPipe === session.pipe && session.isConnected.get()) {
                 database.withTransaction {
-                    check(R2PipeManager.activeSessionPipe === session.pipe) { "Session changed during sections sync" }
+                    session.requireActiveListSession()
                     sectionDao.clearAll()
-                    entities.chunked(10000).forEach { sectionDao.insertAll(it) }
+                    if (rows.isNotEmpty()) sectionDao.insertAll(rows.map(SectionRecord::roomRow))
+                    session.requireActiveListSession()
                 }
                 roomSectionOwner = WeakReference(session.pipe)
             }
-            snapshot.orEmpty()
+            if (captureSnapshot) rows.map(SectionRecord::snapshot) else emptyList()
         }
-        result
     }
 
     suspend fun syncSymbolsToDb(
-        session: R2PipeManager.R2Session? = R2PipeManager.activeSession()
+        session: R2PipeManager.R2Session? = R2PipeManager.activeSession(),
+        forceRefresh: Boolean = false
     ): Result<Unit> = symbolSyncMutex.withLock {
-        val activeSession = session ?: return@withLock Result.failure(IllegalStateException("No active session"))
-        val result = R2PipeManager.executeStream(activeSession, "isj") { inputStream ->
-            database.withTransaction {
-                check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during symbols sync" }
-                symbolDao.clearAll()
-                JsonReader(InputStreamReader(inputStream, "UTF-8")).use { reader ->
-                    reader.isLenient = true
-                    val buffer = mutableListOf<SymbolEntity>()
-                    reader.beginArray()
-                    while (reader.hasNext()) {
-                        reader.beginObject()
-                        var name = ""; var type = ""; var vAddr = 0L; var pAddr = 0L
-                        var isImported = false; var realname: String? = null
-                        while (reader.hasNext()) {
-                            when (reader.nextName()) {
-                                "name" -> name = reader.nextSafeString()
-                                "type" -> type = reader.nextSafeString()
-                                "vaddr" -> vAddr = reader.nextSafeAddr()
-                                "paddr" -> pAddr = reader.nextSafeAddr()
-                                "is_imported" -> isImported = when (reader.peek()) {
-                                    JsonToken.BOOLEAN -> reader.nextBoolean()
-                                    JsonToken.NUMBER -> reader.nextSafeInt() != 0
-                                    JsonToken.STRING -> reader.nextString().let { it == "true" || it == "1" }
-                                    else -> { reader.skipValue(); false }
-                                }
-                                "realname" -> realname = reader.nextSafeString().ifEmpty { null }
-                                else -> reader.skipValue()
-                            }
-                        }
-                        reader.endObject()
-                        buffer.add(SymbolEntity(name = name, type = type, vAddr = vAddr, pAddr = pAddr, isImported = isImported, realname = realname))
-                        if (buffer.size >= 10000) {
-                            check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during symbols sync" }
-                            symbolDao.insertAll(buffer)
-                            buffer.clear()
-                        }
-                    }
-                    reader.endArray()
-                    check(reader.peek() == JsonToken.END_DOCUMENT)
-                    if (buffer.isNotEmpty()) {
-                        check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during symbols sync" }
-                        symbolDao.insertAll(buffer)
-                    }
-                }
-            }
-        }
-        if (result.isFailure) {
-            android.util.Log.e("SyncSymbols", "syncSymbolsToDb FAILED", result.exceptionOrNull())
-        } else {
-            android.util.Log.d("SyncSymbols", "syncSymbolsToDb SUCCESS")
-        }
-        result
+        val active = session ?: return@withLock Result.failure(IllegalStateException("No active session"))
+        syncPagedList(active, "isj", ProjectListTables.symbols, forceRefresh,
+            ::readSymbolRow, symbolDao::clearAll, symbolDao::insertAll)
     }
 
     suspend fun syncImportsToDb(
-        session: R2PipeManager.R2Session? = R2PipeManager.activeSession()
+        session: R2PipeManager.R2Session? = R2PipeManager.activeSession(),
+        forceRefresh: Boolean = false
     ): Result<Unit> = importSyncMutex.withLock {
-        val activeSession = session ?: return@withLock Result.failure(IllegalStateException("No active session"))
-        R2PipeManager.executeStream(activeSession, "iij") { inputStream ->
-            database.withTransaction {
-                check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during imports sync" }
-                importDao.clearAll()
-                JsonReader(InputStreamReader(inputStream, "UTF-8")).use { reader ->
-                    reader.isLenient = true
-                    val buffer = mutableListOf<ImportEntity>()
-                    reader.beginArray()
-                    while (reader.hasNext()) {
-                        reader.beginObject()
-                        var name = ""; var ordinal = 0; var type = ""; var plt = 0L
-                        while (reader.hasNext()) {
-                            when (reader.nextName()) {
-                                "name" -> name = reader.nextSafeString()
-                                "ordinal" -> ordinal = reader.nextSafeInt()
-                                "type" -> type = reader.nextSafeString()
-                                "plt" -> plt = reader.nextSafeAddr()
-                                else -> reader.skipValue()
-                            }
-                        }
-                        reader.endObject()
-                        buffer.add(ImportEntity(name = name, ordinal = ordinal, type = type, plt = plt))
-                        if (buffer.size >= 10000) {
-                            check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during imports sync" }
-                            importDao.insertAll(buffer)
-                            buffer.clear()
-                        }
-                    }
-                    reader.endArray()
-                    check(reader.peek() == JsonToken.END_DOCUMENT)
-                    if (buffer.isNotEmpty()) {
-                        check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during imports sync" }
-                        importDao.insertAll(buffer)
-                    }
-                }
-            }
-        }
+        val active = session ?: return@withLock Result.failure(IllegalStateException("No active session"))
+        syncPagedList(active, "iij", ProjectListTables.imports, forceRefresh,
+            ::readImportRow, importDao::clearAll, importDao::insertAll)
     }
 
     suspend fun syncRelocationsToDb(
-        session: R2PipeManager.R2Session? = R2PipeManager.activeSession()
+        session: R2PipeManager.R2Session? = R2PipeManager.activeSession(),
+        forceRefresh: Boolean = false
     ): Result<Unit> = relocationSyncMutex.withLock {
-        val activeSession = session ?: return@withLock Result.failure(IllegalStateException("No active session"))
-        R2PipeManager.executeStream(activeSession, "irj") { inputStream ->
-            database.withTransaction {
-                check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during relocations sync" }
-                relocationDao.clearAll()
-                JsonReader(InputStreamReader(inputStream, "UTF-8")).use { reader ->
-                    reader.isLenient = true
-                    val buffer = mutableListOf<RelocationEntity>()
-                    reader.beginArray()
-                    while (reader.hasNext()) {
-                        reader.beginObject()
-                        var name = ""; var type = ""; var vAddr = 0L; var pAddr = 0L
-                        while (reader.hasNext()) {
-                            when (reader.nextName()) {
-                                "name" -> name = reader.nextSafeString()
-                                "type" -> type = reader.nextSafeString()
-                                "vaddr" -> vAddr = reader.nextSafeAddr()
-                                "paddr" -> pAddr = reader.nextSafeAddr()
-                                else -> reader.skipValue()
-                            }
-                        }
-                        reader.endObject()
-                        buffer.add(RelocationEntity(name = name, type = type, vAddr = vAddr, pAddr = pAddr))
-                        if (buffer.size >= 10000) {
-                            check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during relocations sync" }
-                            relocationDao.insertAll(buffer)
-                            buffer.clear()
-                        }
-                    }
-                    reader.endArray()
-                    check(reader.peek() == JsonToken.END_DOCUMENT)
-                    if (buffer.isNotEmpty()) {
-                        check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during relocations sync" }
-                        relocationDao.insertAll(buffer)
-                    }
-                }
+        val active = session ?: return@withLock Result.failure(IllegalStateException("No active session"))
+        syncPagedList(active, "irj", ProjectListTables.relocations, forceRefresh,
+            ::readRelocationRow, relocationDao::clearAll, relocationDao::insertAll)
+    }
+
+    private suspend fun <T : Any> syncPagedList(
+        session: R2PipeManager.R2Session,
+        command: String,
+        table: ProjectListTable<T>,
+        forceRefresh: Boolean,
+        readRow: (JsonReader) -> T,
+        clear: suspend () -> Unit,
+        insert: suspend (List<T>) -> Unit,
+        alsoInvalidate: ProjectListTable<*>? = null
+    ): Result<Unit> = listIo {
+        session.requireActiveListSession()
+        val index = session.listIndex()
+        if (index != null) {
+            if (forceRefresh) {
+                index.access { table.invalidate(it, alsoInvalidate) }
+            } else if (restorePagedList(session, index, table, clear, insert)) {
+                return@listIo
             }
+        }
+        session.requireActiveListSession()
+        R2PipeManager.executeStream(session, command, markDirty = false) { stream ->
+            var publish = index?.access { table.begin(it) } != null
+            database.withTransaction {
+                session.requireActiveListSession()
+                clear()
+                val rows = ArrayList<T>(LIST_BATCH_SIZE)
+                suspend fun flush() {
+                    if (rows.isEmpty()) return
+                    currentCoroutineContext().ensureActive()
+                    session.requireActiveListSession()
+                    insert(rows)
+                    if (publish) publish = index?.access { table.append(it, rows) } != null
+                    rows.clear()
+                }
+                stream.readBinList(readRow) { row ->
+                    rows.add(row)
+                    if (rows.size == LIST_BATCH_SIZE) flush()
+                }
+                flush()
+                session.requireActiveListSession()
+            }
+            if (publish) index?.access { table.finish(it) }
+            Unit
+        }.getOrThrow()
+    }
+
+    private suspend fun <T : Any> restorePagedList(
+        session: R2PipeManager.R2Session,
+        index: AnalysisIndex,
+        table: ProjectListTable<T>,
+        clear: suspend () -> Unit,
+        insert: suspend (List<T>) -> Unit
+    ): Boolean {
+        val first = index.readListCache { table.readPage(it, 0, LIST_BATCH_SIZE) } ?: return false
+        return try {
+            database.withTransaction {
+                session.requireActiveListSession()
+                clear()
+                var page = first
+                while (page.rows.isNotEmpty()) {
+                    currentCoroutineContext().ensureActive()
+                    session.requireActiveListSession()
+                    insert(page.rows)
+                    if (page.rows.size < LIST_BATCH_SIZE) break
+                    page = index.readListCache { table.readPage(it, page.lastRowId, LIST_BATCH_SIZE) }
+                        ?: throw ListCacheUnavailable()
+                }
+                session.requireActiveListSession()
+            }
+            true
+        } catch (_: ListCacheUnavailable) {
+            false
         }
     }
 
     suspend fun syncFunctionsToDb(
         session: R2PipeManager.R2Session? = R2PipeManager.activeSession(),
-        preserveCandidates: Boolean = false
+        preserveCandidates: Boolean = false,
+        forceRefresh: Boolean = false
     ): Result<Unit> = functionSyncMutex.withLock {
         val activeSession = session ?: return@withLock Result.failure(IllegalStateException("No active session"))
-        R2PipeManager.executeStream(activeSession, "aflj") { inputStream ->
+        val index = activeSession.analysisIndex
+        if (index != null && index.directPages && index.access { true } == true &&
+            (!forceRefresh || index.reliable || activeSession.replay?.active == true)) {
+            if (forceRefresh) index.invalidatePages()
+            return@withLock Result.success(Unit)
+        }
+        // A manual analysis or arbitrary console edit can create functions outside the journal.
+        index?.directPages = false
+        R2PipeManager.executeStream(activeSession, "aflj", markDirty = false) { inputStream ->
             database.withTransaction {
                 check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during functions sync" }
-                if (preserveCandidates) functionDao.clearAnalyzed() else functionDao.clearAll()
+                if (activeSession.replay?.active != true) {
+                    if (preserveCandidates) functionDao.clearAnalyzed() else functionDao.clearAll()
+                }
                 JsonReader(InputStreamReader(inputStream, "UTF-8")).use { reader ->
                     reader.isLenient = true
                     val buffer = mutableListOf<FunctionEntity>()
@@ -512,34 +565,30 @@ class BinInfoRepository @Inject constructor(
         }
     }
 
-    // Release the function sync lock before scanning so local analysis can refresh the list.
-    internal suspend fun addFunctionCandidates(
-        session: R2PipeManager.R2Session,
-        info: BinInfo?,
-        sections: suspend () -> List<Section>
-    ) {
-        val analysis = session.progressiveAnalysis
-        fun current() = R2PipeManager.activeSessionPipe === session.pipe &&
-            analysis.status.value != ProgressiveAnalysis.Status.Complete
-        if (!analysis.enabled || !current()) return
-        val virtual = DisasmAddressLayout.parseIoVa(
-            R2PipeManager.execute(session, "e io.va", markDirty = false).getOrNull()
-        ) != false
-        suspend fun insert(rows: List<FunctionEntity>) {
-            if (rows.isEmpty()) return
-            database.withTransaction {
-                if (current()) functionDao.insertCandidates(rows)
-            }
+    internal suspend fun insertFunctions(session: R2PipeManager.R2Session, rows: List<FunctionEntity>, candidates: Boolean) {
+        if (rows.isEmpty()) return
+        session.analysisIndex?.takeIf { it.directPages }?.let {
+            it.invalidatePages()
+            return
         }
         functionSyncMutex.withLock {
-            if (!current()) return
-            R2PipeManager.executeStream(session, "isj") { stream ->
-                JsonReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
-                    reader.isLenient = true
-                    reader.readCandidates(virtual) { insert(it) }
-                }
-            }.onFailure { android.util.Log.w("BinInfoRepository", "Function symbol discovery failed", it) }
-            if (!current()) return
+            database.withTransaction {
+                if (R2PipeManager.activeSessionPipe !== session.pipe) return@withTransaction
+                if (candidates) functionDao.insertCandidates(rows) else functionDao.insertAll(rows)
+                check(R2PipeManager.activeSessionPipe === session.pipe)
+            }
+        }
+    }
+
+    internal suspend fun discoverFunctions(
+        session: R2PipeManager.R2Session,
+        info: BinInfo?,
+        virtual: Boolean,
+        cacheDir: File,
+        insert: suspend (List<FunctionEntity>) -> Unit
+    ) {
+        if (R2PipeManager.activeSessionPipe !== session.pipe) return
+        run {
             val entries = buildList {
                 info?.mainAddr?.let {
                     val addr = if (virtual) it.vaddr else it.paddr
@@ -552,9 +601,18 @@ class BinInfoRepository @Inject constructor(
             }
             insert(entries)
         }
-        analysis.scanCallTargets(sections(), virtual) { output ->
-            val rows = callCandidates(output)
-            functionSyncMutex.withLock { insert(rows) }
+        // Do not acquire the Room writer while holding the pipe: refresh takes the locks in reverse.
+        val spool = File.createTempFile("analysis-symbols-", ".json", cacheDir)
+        try {
+            val result = R2PipeManager.executeStream(session, "isj", markDirty = false) { stream ->
+                spool.outputStream().use { stream.copyTo(it, 65536) }
+            }
+            if (result.isSuccess) JsonReader(spool.bufferedReader()).use { reader ->
+                reader.isLenient = true
+                reader.readCandidates(virtual, insert)
+            }
+        } finally {
+            spool.delete()
         }
     }
 

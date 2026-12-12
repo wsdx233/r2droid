@@ -4,6 +4,22 @@ import android.annotation.SuppressLint
 import org.json.JSONObject
 import java.io.File
 
+enum class ProjectMode { FAST, COMPATIBLE, SCRIPT }
+
+enum class RestoreFallback { UNSUPPORTED, INDEX_UNAVAILABLE, REPLAY_FAILED, SNAPSHOT_INVALID }
+
+data class RestoreMetrics(
+    val mode: ProjectMode,
+    val indexMs: Long,
+    val bootstrapMs: Long,
+    val snapshotMs: Long,
+    val foregroundMs: Long,
+    val snapshotLoaded: Boolean,
+    val quickCheck: Boolean,
+    val fallback: RestoreFallback? = null,
+    val backgroundMs: Long? = null
+)
+
 /**
  * Saved project metadata.
  * Stored as JSON file alongside the .r2 script file.
@@ -20,7 +36,9 @@ data class SavedProject(
     val binType: String,                // Binary type (e.g., elf, pe, mach0)
     val analysisLevel: String = "",     // Analysis level used (aaa, aaaa, etc.)
     val ownsBinaryCopy: Boolean = false, // Whether binaryPath points to an app/project-owned copy
-    val writeCacheEnabled: Boolean = false
+    val writeCacheEnabled: Boolean = false,
+    val localCheckpoint: String = "",
+    val projectMode: ProjectMode = ProjectMode.FAST
 ) {
     companion object {
         fun fromJson(json: JSONObject): SavedProject {
@@ -36,7 +54,13 @@ data class SavedProject(
                 binType = json.optString("binType", ""),
                 analysisLevel = json.optString("analysisLevel", ""),
                 ownsBinaryCopy = json.optBoolean("ownsBinaryCopy", false),
-                writeCacheEnabled = json.optBoolean("writeCacheEnabled", false)
+                writeCacheEnabled = json.optBoolean("writeCacheEnabled", false),
+                localCheckpoint = json.optString("localCheckpoint", ""),
+                projectMode = when (json.optString("projectMode")) {
+                    ProjectMode.COMPATIBLE.name -> ProjectMode.COMPATIBLE
+                    ProjectMode.SCRIPT.name -> ProjectMode.SCRIPT
+                    else -> ProjectMode.FAST
+                }
             )
         }
     }
@@ -55,6 +79,8 @@ data class SavedProject(
             put("analysisLevel", analysisLevel)
             put("ownsBinaryCopy", ownsBinaryCopy)
             put("writeCacheEnabled", writeCacheEnabled)
+            if (localCheckpoint.isNotEmpty()) put("localCheckpoint", localCheckpoint)
+            put("projectMode", projectMode.name)
         }
     }
 

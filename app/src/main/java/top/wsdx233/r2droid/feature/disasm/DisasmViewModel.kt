@@ -187,7 +187,6 @@ sealed interface DisasmEvent {
     data class WriteAsm(val session: R2PipeManager.R2Session, val address: Long, val asm: String) : DisasmEvent
     data class WriteHex(val session: R2PipeManager.R2Session, val address: Long, val hex: String) : DisasmEvent
     data class WriteString(val session: R2PipeManager.R2Session, val address: Long, val text: String) : DisasmEvent
-    data class WriteComment(val address: Long, val comment: String) : DisasmEvent
     object RefreshData : DisasmEvent
     object Reset : DisasmEvent
     data class FetchXrefs(val address: Long) : DisasmEvent
@@ -250,6 +249,7 @@ class DisasmViewModel @Inject constructor(
     // Function Info State
     private val _functionInfoState = MutableStateFlow(FunctionInfoState())
     val functionInfoState: StateFlow<FunctionInfoState> = _functionInfoState.asStateFlow()
+    private var functionInfoTarget: R2PipeManager.ActiveTarget? = null
 
     // Function Xrefs State
     private val _functionXrefsState = MutableStateFlow(FunctionXrefsState())
@@ -258,6 +258,7 @@ class DisasmViewModel @Inject constructor(
     // Function Variables State
     private val _functionVariablesState = MutableStateFlow(FunctionVariablesState())
     val functionVariablesState: StateFlow<FunctionVariablesState> = _functionVariablesState.asStateFlow()
+    private var functionVariablesTarget: R2PipeManager.ActiveTarget? = null
 
     // Instruction Detail State
     private val _instructionDetailState = MutableStateFlow(InstructionDetailState())
@@ -389,6 +390,8 @@ class DisasmViewModel @Inject constructor(
         _functionInfoState.value = FunctionInfoState()
         _functionVariablesState.value = FunctionVariablesState()
         _functionXrefsState.value = FunctionXrefsState()
+        functionInfoTarget = null
+        functionVariablesTarget = null
 
         val session = debugSession
         // Native launch and GDB attach can intentionally reopen the same drawer entry in -d mode.
@@ -501,7 +504,6 @@ class DisasmViewModel @Inject constructor(
             is DisasmEvent.WriteAsm -> writeBytes(event.session, event.address, ViewerByteEdit.ASSEMBLY, event.asm)
             is DisasmEvent.WriteHex -> writeBytes(event.session, event.address, ViewerByteEdit.HEX, event.hex)
             is DisasmEvent.WriteString -> writeBytes(event.session, event.address, ViewerByteEdit.TEXT, event.text)
-            is DisasmEvent.WriteComment -> writeComment(event.address, event.comment)
             is DisasmEvent.RefreshData -> refreshData()
             is DisasmEvent.Reset -> reset()
             is DisasmEvent.FetchXrefs -> fetchXrefs(event.address)
@@ -1334,18 +1336,13 @@ class DisasmViewModel @Inject constructor(
         }
     }
 
-    fun writeComment(addr: Long, comment: String) {
-        viewModelScope.launch {
-            val hexAddr = top.wsdx233.r2droid.util.R2Sanitizer.formatHexAddress(addr)
-            if (comment.isEmpty()) {
-                top.wsdx233.r2droid.util.R2PipeManager.execute("CC- @ $hexAddr")
-            } else {
-                val encoded = top.wsdx233.r2droid.util.R2Sanitizer.encodeBase64Comment(comment)
-                top.wsdx233.r2droid.util.R2PipeManager.execute("CCu base64:$encoded @ $hexAddr")
-            }
+    internal suspend fun writeComment(target: R2PipeManager.ActiveTarget, addr: Long, comment: String): Result<String> {
+        val result = disasmRepository.writeComment(target, addr, comment)
+        if (result.isSuccess && target.isCurrent()) {
             resetAndScrollTo(addr)
             _dataModifiedEvent.value = System.currentTimeMillis()
         }
+        return result
     }
 
     
@@ -1382,7 +1379,7 @@ class DisasmViewModel @Inject constructor(
         xrefsJob?.cancel()
         xrefsJob = viewModelScope.launch {
             val session = R2PipeManager.activeSession() ?: return@launch
-            session.progressiveAnalysis.scanReferences(session.cachedSections)
+            session.progressiveAnalysis.prioritize(addr)
             if (session.pipe !== R2PipeManager.activeSessionPipe) return@launch
             val result = disasmRepository.getXrefs(addr)
             currentCoroutineContext().ensureActive()
@@ -1397,10 +1394,9 @@ class DisasmViewModel @Inject constructor(
         _xrefsState.value = _xrefsState.value.copy(visible = false)
     }
 
-    private suspend fun prepareFunction(address: Long, references: Boolean = false): Boolean {
+    private suspend fun prepareFunction(address: Long): Boolean {
         val session = R2PipeManager.activeSession() ?: return false
         session.progressiveAnalysis.ensureFunction(address)
-        if (references) session.progressiveAnalysis.scanReferences(session.cachedSections)
         return session.pipe === R2PipeManager.activeSessionPipe
     }
 
@@ -1503,15 +1499,17 @@ class DisasmViewModel @Inject constructor(
     // === Function Operations ===
 
     private fun analyzeFunction(addr: Long) {
+        val target = R2PipeManager.captureActiveTarget() ?: return
         viewModelScope.launch {
-            val pipe = R2PipeManager.activeSessionPipe ?: return@launch
-            if (disasmRepository.analyzeFunction(addr).isFailure || pipe !== R2PipeManager.activeSessionPipe) return@launch
+            if (disasmRepository.analyzeFunction(target, addr).isFailure || !target.isCurrent()) return@launch
             resetAndScrollTo(addr)
             _dataModifiedEvent.value = System.currentTimeMillis()
         }
     }
 
     private fun fetchFunctionInfo(addr: Long) {
+        val target = R2PipeManager.captureActiveTarget() ?: return
+        functionInfoTarget = target
         _functionInfoState.value = FunctionInfoState(visible = true, isLoading = true, targetAddress = addr)
         viewModelScope.launch {
             if (!prepareFunction(addr)) return@launch
@@ -1520,7 +1518,7 @@ class DisasmViewModel @Inject constructor(
             val typeSuggestions = disasmRepository.getAvailableTypeSuggestions()
                 .getOrDefault(top.wsdx233.r2droid.feature.types.data.LocalTypesSnapshot.COMMON_C_TYPES)
             _functionInfoState.update {
-                if (it.targetAddress != addr) it
+                if (functionInfoTarget !== target || !target.isCurrent() || it.targetAddress != addr) it
                 else it.copy(
                     isLoading = false,
                     isMutating = false,
@@ -1533,55 +1531,42 @@ class DisasmViewModel @Inject constructor(
     }
 
     private fun dismissFunctionInfo() {
+        functionInfoTarget = null
         _functionInfoState.value = _functionInfoState.value.copy(visible = false, errorMessage = null)
     }
 
-    private fun renameFunctionFromInfo(addr: Long, newName: String) {
-        _functionInfoState.update { it.copy(isMutating = true, errorMessage = null) }
-        viewModelScope.launch {
-            val res = disasmRepository.renameFunction(addr, newName)
-            if (res.isFailure) {
-                _functionInfoState.update {
-                    it.copy(isMutating = false, errorMessage = res.exceptionOrNull()?.message ?: "Rename failed")
-                }
-                return@launch
-            }
-            val updated = disasmRepository.getFunctionDetail(addr).getOrNull()
-            _functionInfoState.update { it.copy(isMutating = false, data = updated ?: it.data, errorMessage = null) }
-            resetAndScrollTo(addr)
-            _dataModifiedEvent.value = System.currentTimeMillis()
-        }
+    private fun renameFunctionFromInfo(addr: Long, newName: String) = editFunctionInfo(addr) {
+        disasmRepository.renameFunction(it, addr, newName)
     }
 
-    private fun updateFunctionSignature(addr: Long, signature: String) {
-        _functionInfoState.update { it.copy(isMutating = true, errorMessage = null) }
-        viewModelScope.launch {
-            val res = disasmRepository.setFunctionSignature(addr, signature)
-            if (res.isFailure) {
-                _functionInfoState.update {
-                    it.copy(isMutating = false, errorMessage = res.exceptionOrNull()?.message ?: "Signature update failed")
-                }
-                return@launch
-            }
-            val updated = disasmRepository.getFunctionDetail(addr).getOrNull()
-            _functionInfoState.update { it.copy(isMutating = false, data = updated ?: it.data, errorMessage = null) }
-            resetAndScrollTo(addr)
-            _dataModifiedEvent.value = System.currentTimeMillis()
-        }
+    private fun updateFunctionSignature(addr: Long, signature: String) = editFunctionInfo(addr) {
+        disasmRepository.setFunctionSignature(it, addr, signature)
     }
 
-    private fun updateFunctionCallingConvention(addr: Long, callingConvention: String) {
+    private fun updateFunctionCallingConvention(addr: Long, callingConvention: String) = editFunctionInfo(addr) {
+        disasmRepository.setFunctionCallingConvention(it, addr, callingConvention)
+    }
+
+    private fun editFunctionInfo(addr: Long, edit: suspend (R2PipeManager.ActiveTarget) -> Result<String>) {
+        val target = functionInfoTarget?.takeIf { it.isCurrent() } ?: return
+        if (_functionInfoState.value.targetAddress != addr) return
         _functionInfoState.update { it.copy(isMutating = true, errorMessage = null) }
         viewModelScope.launch {
-            val res = disasmRepository.setFunctionCallingConvention(addr, callingConvention)
-            if (res.isFailure) {
-                _functionInfoState.update {
-                    it.copy(isMutating = false, errorMessage = res.exceptionOrNull()?.message ?: "Calling convention update failed")
+            val result = edit(target)
+            if (!target.isCurrent()) return@launch
+            if (result.isFailure) {
+                if (functionInfoTarget === target) _functionInfoState.update {
+                    it.copy(isMutating = false, errorMessage = result.exceptionOrNull()?.message ?: "Function edit failed")
                 }
                 return@launch
             }
-            val updated = disasmRepository.getFunctionDetail(addr).getOrNull()
-            _functionInfoState.update { it.copy(isMutating = false, data = updated ?: it.data, errorMessage = null) }
+            if (functionInfoTarget === target) {
+                val updated = disasmRepository.getFunctionDetail(addr).getOrNull()
+                if (functionInfoTarget === target && target.isCurrent()) _functionInfoState.update {
+                    it.copy(isMutating = false, data = updated ?: it.data, errorMessage = null)
+                }
+            }
+            if (!target.isCurrent()) return@launch
             resetAndScrollTo(addr)
             _dataModifiedEvent.value = System.currentTimeMillis()
         }
@@ -1590,7 +1575,7 @@ class DisasmViewModel @Inject constructor(
     private fun fetchFunctionXrefs(addr: Long) {
         _functionXrefsState.value = FunctionXrefsState(visible = true, isLoading = true, targetAddress = addr)
         viewModelScope.launch {
-            if (!prepareFunction(addr, references = true)) return@launch
+            if (!prepareFunction(addr)) return@launch
             val result = disasmRepository.getFunctionXrefs(addr)
             if (_functionXrefsState.value.targetAddress != addr) return@launch
             _functionXrefsState.value = _functionXrefsState.value.copy(
@@ -1604,6 +1589,8 @@ class DisasmViewModel @Inject constructor(
     }
 
     private fun fetchFunctionVariables(addr: Long) {
+        val target = R2PipeManager.captureActiveTarget() ?: return
+        functionVariablesTarget = target
         _functionVariablesState.value = FunctionVariablesState(visible = true, isLoading = true, targetAddress = addr)
         viewModelScope.launch {
             if (!prepareFunction(addr)) return@launch
@@ -1611,7 +1598,7 @@ class DisasmViewModel @Inject constructor(
             val suggestions = disasmRepository.getAvailableTypeSuggestions()
                 .getOrDefault(top.wsdx233.r2droid.feature.types.data.LocalTypesSnapshot.COMMON_C_TYPES)
             _functionVariablesState.update {
-                if (it.targetAddress != addr) it
+                if (functionVariablesTarget !== target || !target.isCurrent() || it.targetAddress != addr) it
                 else it.copy(
                     isLoading = false,
                     isMutating = false,
@@ -1623,38 +1610,38 @@ class DisasmViewModel @Inject constructor(
     }
 
     private fun dismissFunctionVariables() {
+        functionVariablesTarget = null
         _functionVariablesState.value = _functionVariablesState.value.copy(visible = false, errorMessage = null)
     }
 
-    private fun renameFunctionVariable(addr: Long, oldName: String, newName: String) {
-        _functionVariablesState.update { it.copy(isMutating = true, errorMessage = null) }
-        viewModelScope.launch {
-            val res = disasmRepository.renameFunctionVariable(addr, newName, oldName)
-            if (res.isFailure) {
-                _functionVariablesState.update {
-                    it.copy(isMutating = false, errorMessage = res.exceptionOrNull()?.message ?: "Rename failed")
-                }
-                return@launch
-            }
-            val updated = disasmRepository.getFunctionVariables(addr).getOrDefault(FunctionVariablesData())
-            _functionVariablesState.update { it.copy(isMutating = false, data = updated, errorMessage = null) }
-            resetAndScrollTo(addr)
-            _dataModifiedEvent.value = System.currentTimeMillis()
-        }
+    private fun renameFunctionVariable(addr: Long, oldName: String, newName: String) = editFunctionVariables(addr) {
+        disasmRepository.renameFunctionVariable(it, addr, newName, oldName)
     }
 
-    private fun retypeFunctionVariable(addr: Long, varName: String, newType: String) {
+    private fun retypeFunctionVariable(addr: Long, varName: String, newType: String) = editFunctionVariables(addr) {
+        disasmRepository.retypeFunctionVariable(it, addr, varName, newType)
+    }
+
+    private fun editFunctionVariables(addr: Long, edit: suspend (R2PipeManager.ActiveTarget) -> Result<String>) {
+        val target = functionVariablesTarget?.takeIf { it.isCurrent() } ?: return
+        if (_functionVariablesState.value.targetAddress != addr) return
         _functionVariablesState.update { it.copy(isMutating = true, errorMessage = null) }
         viewModelScope.launch {
-            val res = disasmRepository.retypeFunctionVariable(addr, varName, newType)
-            if (res.isFailure) {
-                _functionVariablesState.update {
-                    it.copy(isMutating = false, errorMessage = res.exceptionOrNull()?.message ?: "Retype failed")
+            val result = edit(target)
+            if (!target.isCurrent()) return@launch
+            if (result.isFailure) {
+                if (functionVariablesTarget === target) _functionVariablesState.update {
+                    it.copy(isMutating = false, errorMessage = result.exceptionOrNull()?.message ?: "Variable edit failed")
                 }
                 return@launch
             }
-            val updated = disasmRepository.getFunctionVariables(addr).getOrDefault(FunctionVariablesData())
-            _functionVariablesState.update { it.copy(isMutating = false, data = updated, errorMessage = null) }
+            if (functionVariablesTarget === target) {
+                val updated = disasmRepository.getFunctionVariables(addr).getOrDefault(FunctionVariablesData())
+                if (functionVariablesTarget === target && target.isCurrent()) _functionVariablesState.update {
+                    it.copy(isMutating = false, data = updated, errorMessage = null)
+                }
+            }
+            if (!target.isCurrent()) return@launch
             resetAndScrollTo(addr)
             _dataModifiedEvent.value = System.currentTimeMillis()
         }

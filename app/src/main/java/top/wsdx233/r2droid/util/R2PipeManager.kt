@@ -19,6 +19,10 @@ import org.json.JSONObject
 import top.wsdx233.r2droid.R
 import top.wsdx233.r2droid.core.data.prefs.SettingsManager
 import top.wsdx233.r2droid.feature.disasm.data.SessionAddressLayout
+import top.wsdx233.r2droid.feature.project.data.AnalysisIndex
+import top.wsdx233.r2droid.feature.project.data.SessionReplay
+import top.wsdx233.r2droid.core.data.model.ProjectMode
+import top.wsdx233.r2droid.core.data.model.RestoreMetrics
 import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
@@ -82,10 +86,20 @@ object R2PipeManager {
         @Volatile internal var cachedSections: List<top.wsdx233.r2droid.core.data.model.Section>? = null,
         internal val disasmLayout: SessionAddressLayout = SessionAddressLayout()
     ) {
-        internal val progressiveAnalysis = ProgressiveAnalysis { command, dirty ->
-            withSessionTransaction(this, R2PipeManager.sessionId, command, dirty, checkDiagnostics = false) {
-                it(command)
-            }
+        internal val supportsProjectDatabase: Boolean
+            get() = projectPath?.startsWith('/') == true && customCommand == null && !isHttpMode &&
+                !isFridaSession && !writeCacheEnabled && !SettingsManager.useProotMode && !launchFlags.contains("-w")
+        // A temporary script fallback must not change the preferred mode for future opens.
+        val projectMode = MutableStateFlow(ProjectMode.FAST)
+        val restoreMetrics = MutableStateFlow<RestoreMetrics?>(null)
+        internal var analysisIndex: AnalysisIndex?
+            get() = progressiveAnalysis.index
+            set(value) { progressiveAnalysis.index = value }
+        internal var replay: SessionReplay?
+            get() = progressiveAnalysis.replay
+            set(value) { progressiveAnalysis.replay = value }
+        internal val progressiveAnalysis = ProgressiveAnalysis { block ->
+            analysisTransaction(this, block)
         }
     }
 
@@ -164,6 +178,11 @@ object R2PipeManager {
     internal class ActiveTarget internal constructor(private val session: R2Session, private val generation: Int) {
         val isFridaSession: Boolean get() = session.isFridaSession
         val targetLabel: String? get() = session.projectPath ?: session.customCommand
+        val analysisIndex: AnalysisIndex? get() = session.analysisIndex
+        fun markDirty() { session.isDirtyAfterSave = true }
+        fun ensureFunction(address: Long, command: (String) -> String) {
+            session.replay?.ensureFunction(address, command)
+        }
 
         fun isCurrent(): Boolean = isCurrentConnectedSession(session, generation)
 
@@ -204,7 +223,7 @@ object R2PipeManager {
     // 待处理的文件路径，由 HomeViewModel 设置，ProjectViewModel 读取
     var pendingFilePath: String? = null
 
-    data class PendingProjectRestore(val projectId: String, val scriptPath: String, val writeCacheEnabled: Boolean)
+    data class PendingProjectRestore(val projectId: String, val writeCacheEnabled: Boolean)
 
     var pendingProjectRestore: PendingProjectRestore? = null
 
@@ -257,10 +276,32 @@ object R2PipeManager {
     val isR2FridaSession: Boolean
         get() = activeSession()?.isFridaSession == true
 
+    /** Background units use the same admission checks, but never flood the console or dirty the UI. */
+    internal suspend fun <T> analysisTransaction(session: R2Session, block: ((String) -> String) -> T): Result<T> {
+        val generation = sessionId
+        return withContext(Dispatchers.IO) {
+            session.mutex.withLock {
+                if (!isCurrentConnectedSession(session, generation) || session.managedPipe.lease != null) {
+                    return@withLock Result.failure(IllegalStateException("Analysis session is unavailable"))
+                }
+                try {
+                    Result.success(block { pipeCmd(session, it) })
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (!pipeIsRunning(session)) session.isConnected.set(false)
+                    Result.failure(e)
+                }
+            }
+        }
+    }
+
     internal suspend fun <T> exportProjectReplay(
         session: R2Session,
+        afterSave: ((T, (String) -> String) -> Unit)? = null,
+        checkpoint: (() -> T?)? = null,
         block: (InputStream, Int?, String) -> T
-    ): Result<T> = withSessionCommand(session, "PS /dev/stdout", markDirty = false, lease = null,
+    ): Result<T> = withSessionCommand(session, if (checkpoint == null) "PS /dev/stdout" else "Save project", markDirty = false, lease = null,
         render = { "Project replay exported" }) {
         // Check against the live descriptor, not just the launch path: the console can open
         // another file, and older app versions could associate a copy without reopening it.
@@ -275,8 +316,12 @@ object R2PipeManager {
             }
             checkNotNull(raised).getInt("fd")
         }
+        checkpoint?.invoke()?.let { return@withSessionCommand it }
+        session.replay?.finish { pipeCmd(session, it) }
         val formats = pipeCmd(session, "pf.")
-        pipeCmdStream(session, "PS /dev/stdout").use { block(it, fd, formats) }
+        val saved = pipeCmdStream(session, "PS /dev/stdout").use { block(it, fd, formats) }
+        afterSave?.invoke(saved) { pipeCmd(session, it) }
+        saved
     }
 
     internal fun openProjectBinaryPaths(): List<String> = synchronized(sessionsLock) {
@@ -323,6 +368,7 @@ object R2PipeManager {
         } catch (_: Exception) {
         }
         session.jobScope.cancel()
+        session.analysisIndex?.close()
         session.state.value = State.Idle
     }
 
@@ -748,7 +794,13 @@ object R2PipeManager {
                     session.state.value = State.Executing(cmd)
                     publishActiveStateFrom(session.sessionId)
                     LogManager.log(LogType.COMMAND, cmd)
-                    val result = run()
+                    // Raw commands are not representable in the typed edit journal. A failed
+                    // command may also have partially mutated r2. Force a full PS on next save.
+                    val index = if (markDirty && owner == null) session.analysisIndex else null
+                    val revision = index?.editRevision
+                    val result = try { run() } finally {
+                        if (index != null && revision == index.editRevision) index.requireFullSave()
+                    }
                     if (markDirty && owner == null) synchronized(sessionsLock) {
                         _sessions.value[session.sessionId]?.takeIf { it.pipe === session.pipe }?.isDirtyAfterSave = true
                     }
@@ -981,11 +1033,11 @@ object R2PipeManager {
     suspend fun <T> executeStream(sessionId: String, cmd: String, block: suspend (InputStream) -> T): Result<T> {
         val session = _sessions.value[sessionId]
             ?: return Result.failure(IllegalStateException("Session not found: $sessionId"))
-        return executeStream(session, cmd, block)
+        return executeStream(session, cmd, block = block)
     }
 
-    internal suspend fun <T> executeStream(session: R2Session, cmd: String, block: suspend (InputStream) -> T): Result<T> =
-        withSessionCommand(session, cmd, markDirty = true, lease = null, render = { "Stream completed" }) {
+    internal suspend fun <T> executeStream(session: R2Session, cmd: String, markDirty: Boolean = true, block: suspend (InputStream) -> T): Result<T> =
+        withSessionCommand(session, cmd, markDirty, lease = null, render = { "Stream completed" }) {
             val response = pipeCmdStream(session, cmd)
             val stream = if (session.isHttpMode) response else StdioResponseStream(response)
             stream.use { block(it) }

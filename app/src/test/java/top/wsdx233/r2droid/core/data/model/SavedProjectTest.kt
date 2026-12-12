@@ -20,7 +20,8 @@ class SavedProjectTest {
             fileSize = 1048576L,
             archType = "x86_64",
             binType = "elf",
-            analysisLevel = "aaa"
+            analysisLevel = "aaa",
+            projectMode = ProjectMode.COMPATIBLE
         )
         val json = original.toJson()
         val restored = SavedProject.fromJson(json)
@@ -35,6 +36,7 @@ class SavedProjectTest {
         assertEquals(original.archType, restored.archType)
         assertEquals(original.binType, restored.binType)
         assertEquals(original.analysisLevel, restored.analysisLevel)
+        assertEquals(original.projectMode, restored.projectMode)
     }
 
     @Test
@@ -51,6 +53,9 @@ class SavedProjectTest {
         assertEquals("", project.archType)
         assertEquals("", project.binType)
         assertEquals("", project.analysisLevel)
+        assertEquals(ProjectMode.FAST, project.projectMode)
+        json.put("projectMode", "unrecognized")
+        assertEquals(ProjectMode.FAST, SavedProject.fromJson(json).projectMode)
     }
 
     @Test

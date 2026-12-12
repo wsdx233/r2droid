@@ -52,9 +52,16 @@ class ProjectRepository @Inject constructor(
         private const val JSON_RETRY_DELAY_MS = 80L
     }
 
-    suspend fun getOverview(): Result<BinInfo> {
+    suspend fun getOverview(quick: Boolean = false): Result<BinInfo> {
         return try {
             val baseInfo = BinInfo.fromJson(executeRequiredJsonObject("ij"))
+            if (quick) {
+                val entries = executeOptionalJsonArray("iej")
+                return Result.success(baseInfo.copy(
+                    mainAddr = executeOptionalJsonObject("iMj")?.let(MainAddressInfo::fromJson),
+                    entryPoints = List(entries?.length() ?: 0) { EntryPoint.fromJson(entries!!.getJSONObject(it)) }
+                ))
+            }
 
             val r2Entropy = executeOptionalJsonObject("p=ej 64")
                 ?.let(EntropyData::fromJson)
@@ -70,7 +77,7 @@ class ProjectRepository @Inject constructor(
             val hashes = executeOptionalJsonObject("itj")?.let(HashInfo::fromJson)
             val mainAddr = executeOptionalJsonObject("iMj")?.let(MainAddressInfo::fromJson)
 
-            val guessedSizeOut = R2PipeManager.execute("igj").getOrDefault("0").trim()
+            val guessedSizeOut = R2PipeManager.execute("igj", markDirty = false).getOrDefault("0").trim()
             val guessedSize = guessedSizeOut.removePrefix("0x").toLongOrNull(16) ?: 0L
 
             val entryPoints = executeOptionalJsonArray("iej")
@@ -182,7 +189,7 @@ class ProjectRepository @Inject constructor(
      * `?v $s` returns the file size in hex, we convert to decimal.
      */
     suspend fun getFileSize(): Result<Long> {
-        return R2PipeManager.execute("?v \$s").mapCatching { output ->
+        return R2PipeManager.execute("?v \$s", markDirty = false).mapCatching { output ->
             val trimmed = output.toString().trim()
             // Parse hex value (e.g., "0x1234" or just "1234")
             if (trimmed.startsWith("0x", ignoreCase = true)) {
@@ -426,6 +433,7 @@ class ProjectRepository @Inject constructor(
      * axtj @ addr: References FROM other addresses TO current address
      */
     suspend fun getXrefs(addr: Long): Result<XrefsData> {
+        prepareIndexedReferences(addr)
         return runCatching {
             val hexAddr = top.wsdx233.r2droid.util.R2Sanitizer.formatHexAddress(addr)
             // Get refs FROM current address (axfj)
@@ -587,25 +595,6 @@ class ProjectRepository @Inject constructor(
                 bp = parseVarArray("bp", "bp")
             )
         }
-    }
-
-    suspend fun renameFunction(addr: Long, newName: String): Result<String> {
-        val clean = newName.trim()
-        if (!top.wsdx233.r2droid.util.R2Sanitizer.isSafeIdentifier(clean)) {
-            return Result.failure(IllegalArgumentException("Invalid function name"))
-        }
-        return R2PipeManager.execute("afn $clean @ ${top.wsdx233.r2droid.util.R2Sanitizer.formatHexAddress(addr)}")
-    }
-
-    suspend fun renameFunctionVariable(addr: Long, newName: String, oldName: String): Result<String> {
-        val cleanNew = newName.trim()
-        val cleanOld = oldName.trim()
-        if (!top.wsdx233.r2droid.util.R2Sanitizer.isSafeIdentifier(cleanNew) ||
-            !top.wsdx233.r2droid.util.R2Sanitizer.isSafeIdentifier(cleanOld)
-        ) {
-            return Result.failure(IllegalArgumentException("Invalid variable name"))
-        }
-        return R2PipeManager.execute("afvn $cleanNew $cleanOld @ ${top.wsdx233.r2droid.util.R2Sanitizer.formatHexAddress(addr)}")
     }
 
     // === Graph Operations ===

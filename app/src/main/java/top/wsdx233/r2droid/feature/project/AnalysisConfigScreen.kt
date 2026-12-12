@@ -51,6 +51,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +62,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import top.wsdx233.r2droid.core.data.prefs.SettingsManager
 import top.wsdx233.r2droid.R
+import top.wsdx233.r2droid.core.data.model.ProjectMode
 import top.wsdx233.r2droid.util.ProgressiveAnalysis
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToLong
@@ -76,7 +78,8 @@ fun AnalysisConfigScreen(
         flags: String,
         saveAsProject: Boolean,
         projectName: String,
-        copyBinary: Boolean
+        copyBinary: Boolean,
+        mode: ProjectMode
     ) -> Unit
 ) {
     val defaultProjectName = remember(filePath) {
@@ -90,18 +93,21 @@ fun AnalysisConfigScreen(
     var saveAsProject by remember(filePath) { mutableStateOf(false) }
     var projectName by remember(filePath) { mutableStateOf(defaultProjectName) }
     var copyBinary by remember(filePath) { mutableStateOf(false) }
+    var projectMode by rememberSaveable(filePath) { mutableStateOf(ProjectMode.FAST) }
+    var showModeDialog by rememberSaveable(filePath) { mutableStateOf(false) }
     
     val context = LocalContext.current
-    var fileSize by remember { mutableStateOf(0L) }
+    var targetInfo by remember(filePath) { mutableStateOf<AnalysisTargetInfo?>(null) }
+    val fileSize = targetInfo?.size ?: 0L
     var benchmarkScore by remember { mutableStateOf(SettingsManager.analysisBenchmarkScore) }
     var benchmarking by remember { mutableStateOf(false) }
     
     LaunchedEffect(filePath) {
-        fileSize = withContext(Dispatchers.IO) {
+        targetInfo = withContext(Dispatchers.IO) {
             try {
                 val file = java.io.File(filePath)
-                if (file.exists()) {
-                    file.length()
+                if (file.isFile) {
+                    AnalysisTargetInfo(size = file.length(), isLocalFile = true)
                 } else if (filePath.startsWith("content://")) {
                     val uri = android.net.Uri.parse(filePath)
                     var size = 0L
@@ -111,13 +117,13 @@ fun AnalysisConfigScreen(
                             if (sizeIndex != -1) size = cursor.getLong(sizeIndex)
                         }
                     }
-                    size
+                    AnalysisTargetInfo(size)
                 } else {
-                    0L
+                    AnalysisTargetInfo(0L)
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
-                0L
+                AnalysisTargetInfo(0L)
             }
         }
     }
@@ -140,6 +146,26 @@ fun AnalysisConfigScreen(
         customCmd = customCmd,
         benchmarkScore = benchmarkScore
     )
+    val writable = isWritable && !writeCacheEnabled
+    val databaseAvailable = databaseProjectModeAvailable(
+        isLocalFile = targetInfo?.isLocalFile != false,
+        writable = writable,
+        writeCacheEnabled = writeCacheEnabled,
+        flags = customFlags
+    )
+    val effectiveMode = projectMode.availableMode(databaseAvailable)
+
+    if (showModeDialog) {
+        ProjectModeDialog(
+            initialMode = effectiveMode,
+            databaseAvailable = databaseAvailable,
+            onDismiss = { showModeDialog = false },
+            onConfirm = { mode ->
+                projectMode = mode
+                showModeDialog = false
+            }
+        )
+    }
 
     Scaffold(
         topBar = {
@@ -340,6 +366,12 @@ fun AnalysisConfigScreen(
             // Project Options
             Text(stringResource(R.string.analysis_project_options), style = MaterialTheme.typography.titleMedium)
 
+            ProjectModeSetting(
+                mode = effectiveMode,
+                databaseAvailable = databaseAvailable,
+                onClick = { showModeDialog = true }
+            )
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -456,12 +488,13 @@ fun AnalysisConfigScreen(
                     val finalCmd = if (selectedLevel == "custom") customCmd else selectedLevel
                     onStartAnalysis(
                         finalCmd,
-                        isWritable && !writeCacheEnabled,
+                        writable,
                         writeCacheEnabled,
                         customFlags,
                         saveAsProject,
                         projectName.ifBlank { defaultProjectName },
-                        copyBinary
+                        copyBinary,
+                        effectiveMode
                     )
                 },
                 modifier = Modifier.fillMaxWidth().height(56.dp)
@@ -473,6 +506,8 @@ fun AnalysisConfigScreen(
         }
     }
 }
+
+private data class AnalysisTargetInfo(val size: Long, val isLocalFile: Boolean = false)
 
 private suspend fun runAndSaveAnalysisBenchmark(): Float = withContext(Dispatchers.Default) {
     val iterations = maxOf(6_000_000, Runtime.getRuntime().availableProcessors() * 1_500_000)

@@ -1,6 +1,5 @@
 package top.wsdx233.r2droid.feature.home
 
-import android.content.Context
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -183,7 +182,7 @@ fun HomeScreen(
                 HomeSavedProjectsPane(
                     modifier = Modifier.weight(0.6f),
                     viewModel = viewModel,
-                    context = context,
+                    onRestoreRequest = { viewModel.onRestoreProject(context, it) },
                     onDeleteRequest = { showDeleteDialog = it }
                 )
             }
@@ -194,7 +193,7 @@ fun HomeScreen(
                 onOpenExistingSession = onNavigateToProject,
                 onOpenFile = { filePickerLauncher.launch("*/*") },
                 viewModel = viewModel,
-                context = context,
+                onRestoreRequest = { viewModel.onRestoreProject(context, it) },
                 onDeleteRequest = { showDeleteDialog = it }
             )
         }
@@ -284,7 +283,7 @@ private fun HomeLeftPane(
 private fun HomeSavedProjectsPane(
     modifier: Modifier,
     viewModel: HomeViewModel,
-    context: Context,
+    onRestoreRequest: (SavedProject) -> Unit,
     onDeleteRequest: (SavedProject) -> Unit
 ) {
     val restoringId = viewModel.restoringProjectId
@@ -318,7 +317,7 @@ private fun HomeSavedProjectsPane(
                         isBinaryAccessible = viewModel.projectBinaryAccessible[project.id] ?: true,
                         isRestoring = restoringId == project.id,
                         interactionEnabled = interactionEnabled,
-                        onRestore = { viewModel.onRestoreProject(context, project) },
+                        onRestore = { onRestoreRequest(project) },
                         onDelete = { onDeleteRequest(project) }
                     )
                 }
@@ -333,7 +332,7 @@ private fun HomeCompactLayout(
     onOpenExistingSession: () -> Unit,
     onOpenFile: () -> Unit,
     viewModel: HomeViewModel,
-    context: Context,
+    onRestoreRequest: (SavedProject) -> Unit,
     onDeleteRequest: (SavedProject) -> Unit
 ) {
     val restoringId = viewModel.restoringProjectId
@@ -428,7 +427,7 @@ private fun HomeCompactLayout(
                         isBinaryAccessible = viewModel.projectBinaryAccessible[project.id] ?: true,
                         isRestoring = restoringId == project.id,
                         interactionEnabled = interactionEnabled,
-                        onRestore = { viewModel.onRestoreProject(context, project) },
+                        onRestore = { onRestoreRequest(project) },
                         onDelete = { onDeleteRequest(project) }
                     )
                 }

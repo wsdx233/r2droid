@@ -35,7 +35,7 @@ class ProgressiveAnalysisConfigTest {
         val choices = mutableListOf<String>()
         compose.setContent {
             R2droidTheme(darkTheme = false, dynamicColor = false) {
-                AnalysisConfigScreen("example.so") { cmd, _, _, _, _, _, _ -> choices += cmd }
+                AnalysisConfigScreen("example.so") { cmd, _, _, _, _, _, _, _ -> choices += cmd }
             }
         }
         val none = compose.onNodeWithText("无")
@@ -45,7 +45,7 @@ class ProgressiveAnalysisConfigTest {
         assertTrue(position.top > none.fetchSemanticsNode().boundsInRoot.bottom)
         assertTrue(position.bottom < quick.fetchSemanticsNode().boundsInRoot.top)
         progressive.performClick()
-        compose.onNodeWithText("打开时跳过分析").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(app.getString(R.string.analysis_progressive_estimate)).performScrollTo().assertIsDisplayed()
         val start = compose.onNodeWithText(app.getString(R.string.analysis_start_btn))
         start.performScrollTo().performClick()
         none.performScrollTo().performClick()

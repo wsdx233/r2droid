@@ -16,10 +16,18 @@ import top.wsdx233.r2droid.core.data.model.Xref
 import top.wsdx233.r2droid.core.data.model.XrefWithDisasm
 import top.wsdx233.r2droid.core.data.model.XrefsData
 import top.wsdx233.r2droid.core.data.source.R2DataSource
+import top.wsdx233.r2droid.feature.project.data.EditRecorder
+import top.wsdx233.r2droid.feature.project.data.EditJournal
+import top.wsdx233.r2droid.feature.project.data.ProjectEdit
+import top.wsdx233.r2droid.feature.project.data.ProjectEdit.Kind
+import top.wsdx233.r2droid.feature.project.data.editedFunction
+import top.wsdx233.r2droid.feature.project.data.entryAddress
+import top.wsdx233.r2droid.feature.project.data.prepareIndexedReferences
 import top.wsdx233.r2droid.util.ProgressiveAnalysis
 import top.wsdx233.r2droid.util.R2PipeManager
 import top.wsdx233.r2droid.util.R2Sanitizer
 import top.wsdx233.r2droid.util.optUnsignedLong
+import top.wsdx233.r2droid.util.suspendRunCatching
 
 import javax.inject.Inject
 class DisasmRepository @Inject constructor(private val r2DataSource: R2DataSource) {
@@ -99,6 +107,7 @@ class DisasmRepository @Inject constructor(private val r2DataSource: R2DataSourc
     }
 
     suspend fun getXrefs(addr: Long): Result<XrefsData> {
+        prepareIndexedReferences(addr)
         return runCatching {
             val hexAddr = addr.toHexAddr()
             // Get refs FROM current address (axfj)
@@ -188,12 +197,21 @@ class DisasmRepository @Inject constructor(private val r2DataSource: R2DataSourc
 
     // === Function Operations ===
 
-    suspend fun analyzeFunction(addr: Long): Result<String> {
-        val hex = addr.toHexAddr()
-        val command = if (R2PipeManager.activeSession()?.progressiveAnalysis?.enabled == true) {
-            ProgressiveAnalysis.localFunctionCommand(hex)
-        } else "af @ $hex"
-        return r2DataSource.execute(command)
+    internal suspend fun analyzeFunction(target: R2PipeManager.ActiveTarget, addr: Long): Result<String> = suspendRunCatching {
+        val progressive = R2PipeManager.activeSession()?.progressiveAnalysis?.enabled == true
+        target.checkedTransaction("Analyze function", markDirty = true) { command ->
+            val index = target.analysisIndex
+            val recreated = index != null && EditJournal.isFunctionDeleted(index, addr)
+            if (recreated) target.ensureFunction(addr, command)
+            val edit = ProjectEdit(Kind.FUNCTION_RECREATE, addr)
+            val output = command(if (recreated || progressive) edit.literalCommand() else "af @ ${addr.toHexAddr()}")
+            if (recreated) {
+                val function = editedFunction(command, addr)
+                check(function.entryAddress() == addr) { "Radare2 did not recreate the function at this address." }
+                EditRecorder(index, target::markDirty).record(edit, name = function.getString("name"), size = function.getLong("size"))
+            }
+            output
+        }
     }
 
     suspend fun getFunctionDetail(addr: Long): Result<FunctionDetailInfo?> {
@@ -238,59 +256,31 @@ class DisasmRepository @Inject constructor(private val r2DataSource: R2DataSourc
         }
     }
 
-    suspend fun renameFunction(addr: Long, newName: String): Result<String> {
-        val cleanName = newName.trim()
-        if (!top.wsdx233.r2droid.util.R2Sanitizer.isSafeIdentifier(cleanName)) {
-            return Result.failure(IllegalArgumentException("Invalid function name."))
+    internal suspend fun writeComment(target: R2PipeManager.ActiveTarget, addr: Long, comment: String): Result<String> =
+        suspendRunCatching {
+            val edit = ProjectEdit(Kind.COMMENT, addr, comment)
+            val command = edit.literalCommand()
+            target.checkedTransaction("Set comment", markDirty = true) { run ->
+                val output = run(command)
+                EditRecorder(target.analysisIndex, target::markDirty).record(edit)
+                output
+            }
         }
-        return r2DataSource.execute("afn $cleanName @ ${addr.toHexAddr()}")
-    }
 
-    suspend fun renameFunctionVariable(addr: Long, newName: String, oldName: String): Result<String> {
-        val cleanNew = newName.trim()
-        val cleanOld = oldName.trim()
-        if (!top.wsdx233.r2droid.util.R2Sanitizer.isSafeIdentifier(cleanNew) ||
-            !top.wsdx233.r2droid.util.R2Sanitizer.isSafeIdentifier(cleanOld)
-        ) {
-            return Result.failure(IllegalArgumentException("Invalid variable name."))
-        }
-        return r2DataSource.execute("afvn $cleanNew $cleanOld @ ${addr.toHexAddr()}")
-    }
+    internal suspend fun renameFunction(target: R2PipeManager.ActiveTarget, addr: Long, newName: String): Result<String> =
+        editFunction(target, ProjectEdit(Kind.FUNCTION_NAME, addr, newName.trim()))
 
-    suspend fun retypeFunctionVariable(addr: Long, varName: String, newType: String): Result<String> {
-        val cleanVar = varName.trim()
-        val cleanType = newType.trim().trim('"').trim()
-        if (!top.wsdx233.r2droid.util.R2Sanitizer.isSafeIdentifier(cleanVar)) {
-            return Result.failure(IllegalArgumentException("Invalid variable name."))
-        }
-        if (cleanType.isEmpty() || top.wsdx233.r2droid.util.R2Sanitizer.hasCommandInjection(cleanType) ||
-            cleanType.any { it == '"' || it == '@' || it == '>' || it == '<' }
-        ) {
-            return Result.failure(IllegalArgumentException("Invalid variable type."))
-        }
-        val cmd = "afvt $cleanVar \"$cleanType\" @ ${addr.toHexAddr()}"
-        return executeCheckedMutation(cmd)
-    }
+    internal suspend fun renameFunctionVariable(target: R2PipeManager.ActiveTarget, addr: Long, newName: String, oldName: String): Result<String> =
+        editFunction(target, ProjectEdit(Kind.VARIABLE_NAME, addr, newName.trim(), oldName.trim()))
 
-    suspend fun setFunctionSignature(addr: Long, signature: String): Result<String> {
-        val cleanSig = signature.replace('\r', ' ').replace('\n', ' ').trim().trimEnd(';').trim()
-        if (cleanSig.isEmpty() || top.wsdx233.r2droid.util.R2Sanitizer.hasCommandInjection(cleanSig) ||
-            cleanSig.any { it == '@' || it == '>' || it == '<' }
-        ) {
-            return Result.failure(IllegalArgumentException("Invalid function signature."))
-        }
-        val cmd = "afs $cleanSig @ ${addr.toHexAddr()}"
-        return executeCheckedMutation(cmd)
-    }
+    internal suspend fun retypeFunctionVariable(target: R2PipeManager.ActiveTarget, addr: Long, varName: String, newType: String): Result<String> =
+        editFunction(target, ProjectEdit(Kind.VARIABLE_TYPE, addr, varName.trim(), newType.trim().trim('"').trim()))
 
-    suspend fun setFunctionCallingConvention(addr: Long, callingConvention: String): Result<String> {
-        val cleanCc = callingConvention.trim()
-        if (!top.wsdx233.r2droid.util.R2Sanitizer.isSafeIdentifier(cleanCc)) {
-            return Result.failure(IllegalArgumentException("Invalid calling convention."))
-        }
-        val cmd = "afc $cleanCc @ ${addr.toHexAddr()}"
-        return executeCheckedMutation(cmd)
-    }
+    internal suspend fun setFunctionSignature(target: R2PipeManager.ActiveTarget, addr: Long, signature: String): Result<String> =
+        editFunction(target, ProjectEdit(Kind.SIGNATURE, addr, signature.replace('\r', ' ').replace('\n', ' ').trim().trimEnd(';').trim()))
+
+    internal suspend fun setFunctionCallingConvention(target: R2PipeManager.ActiveTarget, addr: Long, callingConvention: String): Result<String> =
+        editFunction(target, ProjectEdit(Kind.CALLING_CONVENTION, addr, callingConvention.trim()))
 
     suspend fun getAvailableCallingConventions(): Result<List<top.wsdx233.r2droid.feature.types.data.CallingConventionInfo>> {
         return top.wsdx233.r2droid.util.suspendRunCatching {
@@ -320,14 +310,29 @@ class DisasmRepository @Inject constructor(private val r2DataSource: R2DataSourc
         }
     }
 
-    private suspend fun executeCheckedMutation(command: String): Result<String> {
-        val target = R2PipeManager.captureActiveTarget()
-        return if (target != null) {
-            top.wsdx233.r2droid.util.suspendRunCatching {
-                target.checkedTransaction(command, markDirty = true) { cmd -> cmd(command) }
+    private suspend fun editFunction(target: R2PipeManager.ActiveTarget, request: ProjectEdit): Result<String> = suspendRunCatching {
+        target.checkedTransaction("Edit function", markDirty = true) { command ->
+            target.ensureFunction(request.address, command)
+            val entry = editedFunction(command, request.address).entryAddress()
+            val edit = request.copy(address = entry)
+            val output = command(edit.literalCommand())
+            val currentName = when (edit.kind) {
+                Kind.FUNCTION_NAME, Kind.SIGNATURE -> {
+                    val actual = editedFunction(command, entry).optString("name")
+                    if (edit.kind == Kind.FUNCTION_NAME) check(actual == edit.value) { "Radare2 did not rename the function." }
+                    actual.takeIf(String::isNotEmpty)
+                }
+                Kind.VARIABLE_NAME -> {
+                    val names = command("afvn @ ${entry.toHexAddr()}").lineSequence().map(String::trim).toSet()
+                    check(edit.value in names && (edit.value == edit.extra || edit.extra !in names)) {
+                        "Radare2 did not rename the variable."
+                    }
+                    null
+                }
+                else -> null
             }
-        } else {
-            r2DataSource.execute(command)
+            EditRecorder(target.analysisIndex, target::markDirty).record(edit, name = currentName)
+            output
         }
     }
 

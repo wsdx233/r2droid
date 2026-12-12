@@ -28,8 +28,15 @@ class AnnotationIntegrationTest {
                 override suspend fun <T> transaction(operation: String, markDirty: Boolean, block: ((String) -> String) -> T): T =
                     block { console.execute(pipe, it).checkedStdout() }
             }
-            session.mutate("fs selected")
-            session.mutate("CC note @ 0")
+            session.transaction("Initialize metadata", markDirty = true) { command ->
+                command("fs selected")
+                command(top.wsdx233.r2droid.feature.project.data.ProjectEdit(
+                    top.wsdx233.r2droid.feature.project.data.ProjectEdit.Kind.COMMENT, 0, "long note"
+                ).literalCommand())
+                command(top.wsdx233.r2droid.feature.project.data.ProjectEdit(
+                    top.wsdx233.r2droid.feature.project.data.ProjectEdit.Kind.COMMENT, 0, "note"
+                ).literalCommand())
+            }
             session.setName(0, null, "first_name")
             session.setName(32, null, "elsewhere")
             assertTrue(session.toggleBookmark(0))
@@ -46,7 +53,7 @@ class AnnotationIntegrationTest {
             assertEquals(8, JSONArray(session.query("pdj 1 @ 0")).getJSONObject(0).getInt("size"))
             session.applySemantic(AnnotationAction.CODE, 0, "")
             assertEquals(listOf(AnnotationRow(0, "note")), session.listComments())
-            session.mutate("CC keep @ 1")
+            session.transaction("Set neighboring comment", markDirty = true) { it("CC keep @ 1") }
             session.applySemantic(AnnotationAction.UNDEFINE, 0, "")
             assertEquals(listOf(AnnotationRow(1, "keep")), session.listComments())
             assertEquals(listOf("new_name"), session.namesAt(0))
