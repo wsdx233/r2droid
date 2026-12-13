@@ -64,6 +64,7 @@ class ProgressiveAnalysisUiTest {
     fun addressXrefsShowProgressInsteadOfNoResultsUntilScanFinishes() {
         val loading = mutableStateOf(true)
         val scanning = mutableStateOf(false)
+        val incomplete = mutableStateOf(true)
         val data = mutableStateOf(XrefsData())
         compose.setContent {
             MaterialTheme {
@@ -72,7 +73,7 @@ class ProgressiveAnalysisUiTest {
                     isLoading = loading.value,
                     isScanning = scanning.value,
                     targetAddress = 0x1000L,
-                    showProgressiveWarning = scanning.value,
+                    showProgressiveWarning = !loading.value && incomplete.value,
                     onDismiss = {},
                     onJump = {}
                 )
@@ -98,7 +99,13 @@ class ProgressiveAnalysisUiTest {
         }
         compose.onNodeWithText("0x2000").assertIsDisplayed()
         footer.assertIsDisplayed()
-        compose.runOnIdle { scanning.value = false; data.value = XrefsData() }
+        compose.runOnIdle { scanning.value = false }
+        compose.onNodeWithText("0x2000").assertIsDisplayed()
+        warning.assertIsDisplayed()
+        progress.assertDoesNotExist()
+        footer.assertDoesNotExist()
+
+        compose.runOnIdle { incomplete.value = false; data.value = XrefsData() }
         progress.assertDoesNotExist()
         empty.assertIsDisplayed()
         footer.assertDoesNotExist()

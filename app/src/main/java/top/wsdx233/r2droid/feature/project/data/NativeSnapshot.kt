@@ -46,17 +46,18 @@ internal object NativeSnapshot {
         }
     }
 
-    /** Run after restoring the binary's maps, and before replaying any saved xrefs. */
+    /** Replace startup xrefs after restoring maps on a fresh pipe. On a partial load, the
+     * caller replays the saved xrefs from the project index. */
     fun load(file: File, command: (String) -> String): Boolean {
         val source = fileOrNull { file.canonicalFile } ?: return false
         val path = source.path.takeIf(safePath::matches) ?: return false
         if (!source.isFile) return false
         val count = fileOrNull { compactXrefCount(source) } ?: return false
-        if (!hasProjectPlugin(command) || xrefCount(command("axlc")) != 0L) return false
-        // `prj load`, unlike `prj open`, does not replace the current descriptor. The
-        // loader can report success even when r_anal_xrefs_set rejects some addresses.
-        if (xrefCount(command("prj load $path && axlc")) == count) return true
-        command("ax-*") // The reference database was empty before the attempted merge.
+        if (!hasProjectPlugin(command)) return false
+        // Opening an ELF can already create relocation refs. Clear them so the count checks
+        // this snapshot alone, not the union of its refs with the ones created at startup.
+        if (xrefCount(command("ax-*;prj load $path && axlc")) == count) return true
+        command("ax-*") // Discard any partial merge before replaying the saved refs.
         return false
     }
 

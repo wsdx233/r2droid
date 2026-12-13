@@ -1,11 +1,14 @@
 package top.wsdx233.r2droid.util
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import top.wsdx233.r2droid.core.data.model.Section
 import top.wsdx233.r2droid.feature.project.data.AnalysisRef
@@ -92,17 +95,78 @@ class ProgressiveAnalysisTest {
         val analysis = engine { cmd -> error("unexpected $cmd") }.apply { enabled = true }
         val started = CompletableDeferred<Unit>()
         val finish = CompletableDeferred<Unit>()
-        val job = launch { analysis.runFull { started.complete(Unit); finish.await() } }
+        var refreshes = 0
+        val refresh: () -> Unit = { refreshes++ }
+        val job = launch { analysis.runFull(onFinished = refresh) { started.complete(Unit); finish.await() } }
         started.await()
-        analysis.runFull { error("duplicate run") }
+        analysis.runFull(onFinished = refresh) { error("duplicate run") }
         analysis.interrupt()
         finish.complete(Unit)
         job.join()
         assertEquals(ProgressiveAnalysis.Status.Failed, analysis.status.value)
-        analysis.runFull { }
+        assertEquals(1, refreshes)
+        analysis.runFull(onFinished = refresh) { }
         assertEquals(ProgressiveAnalysis.Status.Complete, analysis.status.value)
         analysis.scan()
         analysis.ensureFunction(16)
-        analysis.runFull { error("duplicate run") }
+        analysis.runFull(onFinished = refresh) { error("duplicate run") }
+        assertEquals(2, refreshes)
+    }
+
+    @Test fun canceledFullPassRefreshesOnceAndLaterFunctionsArriveAsDeltas() = runTest {
+        val defined = mutableSetOf<String>()
+        val analysis = engine { command ->
+            val address = command.substringAfter(" @ ").substringBefore(' ')
+            when {
+                command.startsWith("af @ ") -> {
+                    defined += address
+                    ""
+                }
+                command.startsWith("afij @ ") && address in defined -> "[{\"addr\":\"$address\",\"name\":\"fcn\"}]"
+                command.startsWith("afij @ ") -> "[]"
+                else -> ""
+            }
+        }.apply { enabled = true }
+        analysis.ensureFunction(16)
+        val before = analysis.functionChanges.value
+        var refreshes = 0
+        val started = CompletableDeferred<Unit>()
+        val job = launch {
+            analysis.runFull(onFinished = { refreshes++ }) {
+                started.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        started.await()
+        job.cancelAndJoin()
+
+        assertEquals(ProgressiveAnalysis.Status.Failed, analysis.status.value)
+        assertEquals(1, refreshes)
+        assertEquals(before, analysis.functionChanges.value)
+        assertTrue(analysis.drainChanges().isEmpty())
+        assertTrue(analysis.consumeFullRefresh())
+
+        for (address in listOf(32L, 48L)) {
+            analysis.ensureFunction(address)
+            assertEquals(listOf(address), analysis.drainChanges().map { it.addr })
+        }
+        assertEquals(before + 2, analysis.functionChanges.value)
+        assertEquals(1, refreshes)
+        assertFalse(analysis.consumeFullRefresh())
+    }
+
+    @Test fun failedFullPassPublishesOneRefreshAndPropagatesTheFailure() = runTest {
+        val analysis = engine { error("unexpected $it") }.apply { enabled = true }
+        val failure = IllegalStateException("analysis failed")
+        var refreshes = 0
+        try {
+            analysis.runFull(onFinished = { refreshes++ }) { throw failure }
+            fail("Expected full analysis failure")
+        } catch (error: IllegalStateException) {
+            assertEquals(failure, error)
+        }
+        assertEquals(ProgressiveAnalysis.Status.Failed, analysis.status.value)
+        assertEquals(1, refreshes)
+        assertEquals(0L, analysis.functionChanges.value)
     }
 }

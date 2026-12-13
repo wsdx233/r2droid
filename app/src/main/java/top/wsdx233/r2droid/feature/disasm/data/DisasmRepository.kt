@@ -14,16 +14,17 @@ import top.wsdx233.r2droid.core.data.model.Xref
 import top.wsdx233.r2droid.core.data.model.XrefWithDisasm
 import top.wsdx233.r2droid.core.data.model.XrefsData
 import top.wsdx233.r2droid.core.data.source.R2DataSource
+import top.wsdx233.r2droid.feature.project.data.AnalysisRef
 import top.wsdx233.r2droid.feature.project.data.EditRecorder
 import top.wsdx233.r2droid.feature.project.data.EditJournal
 import top.wsdx233.r2droid.feature.project.data.ProjectEdit
 import top.wsdx233.r2droid.feature.project.data.ProjectEdit.Kind
 import top.wsdx233.r2droid.feature.project.data.editedFunction
 import top.wsdx233.r2droid.feature.project.data.entryAddress
-import top.wsdx233.r2droid.feature.project.data.prepareIndexedReferences
 import top.wsdx233.r2droid.util.ProgressiveAnalysis
 import top.wsdx233.r2droid.util.R2PipeManager
 import top.wsdx233.r2droid.util.R2Sanitizer
+import top.wsdx233.r2droid.util.parseXrefRows
 import top.wsdx233.r2droid.util.suspendRunCatching
 
 import javax.inject.Inject
@@ -105,37 +106,88 @@ class DisasmRepository @Inject constructor(private val r2DataSource: R2DataSourc
 
     internal suspend fun getXrefs(
         target: R2PipeManager.ActiveTarget,
-        addr: Long,
-        previous: XrefsData? = null
+        addr: Long
     ): Result<XrefsData> = suspendRunCatching {
-        if (previous == null) prepareIndexedReferences(addr)
+        // r2 treats the all-ones address as an unfiltered request for the entire xref database.
+        require(addr != -1L)
         val hex = addr.toHexAddr()
-        // /r adds incoming edges only. Keep the outgoing column during the refresh.
-        val from = previous?.refsFrom ?: run {
-            val rows = target.xrefRows("axfj @ $hex")
-            List(rows.length()) { i ->
-                val ref = Xref.fromJson(rows.getJSONObject(i))
-                val name = target.xrefDetails("afij @ ${ref.to.toHexAddr()}")?.optString("name").orEmpty()
-                target.describeXref(ref.copy(fcnName = name), ref.to)
-            }
-        }
-        val rows = target.xrefRows("axtj @ $hex")
-        val to = List(rows.length()) { i ->
-            val ref = Xref.fromJson(rows.getJSONObject(i)).copy(to = addr)
-            target.describeXref(ref, ref.from)
-        }
-        XrefsData(from, to)
+        val from = target.readXrefs("axfj @ $hex")
+        val to = target.readXrefs("axtj @ $hex", to = addr)
+        // The lazy project index may know edges not materialized in r2 yet. Overlay only those
+        // missing from the pipe; opening the dialog must never replay over a native edge.
+        val indexed = target.indexedXrefs(addr)
+        XrefsData(
+            mergeIndexedXrefs(from, indexed, addr, outgoing = true)
+                .map { target.describeXref(it, it.to, findFunction = true) },
+            mergeIndexedXrefs(to, indexed, addr, outgoing = false)
+                .map { target.describeXref(it, it.from, findFunction = it.opcode.isEmpty()) }
+        )
     }
 
-    private suspend fun R2PipeManager.ActiveTarget.xrefRows(command: String) =
-        R2Sanitizer.parseJsonArray(execute(command, markDirty = false).getOrThrow().ifBlank { "[]" })
+    internal suspend fun mergeIncomingXrefs(
+        target: R2PipeManager.ActiveTarget,
+        known: XrefsData,
+        hits: List<Xref>
+    ): Result<XrefsData> = suspendRunCatching {
+        if (hits.isEmpty()) return@suspendRunCatching known
+        val seen = known.refsTo.mapTo(HashSet()) { it.xref.from }
+        val added = ArrayList<XrefWithDisasm>()
+        for (hit in hits) {
+            if (!seen.add(hit.from)) continue
+            val row = target.describeXref(hit, hit.from, findFunction = true)
+            // The isolated scanner still has r2's direct jump classification bug. This is a
+            // display-only correction for new hits; a live or indexed type always takes priority.
+            added.add(if (hit.type == "CALL" && (row.instrType == "jmp" || row.instrType == "cjmp")) {
+                row.copy(xref = row.xref.copy(type = "JUMP"))
+            } else row)
+        }
+        if (added.isEmpty()) known else known.copy(refsTo = known.refsTo + added)
+    }
 
-    private suspend fun R2PipeManager.ActiveTarget.xrefDetails(command: String) =
-        suspendRunCatching { xrefRows(command).optJSONObject(0) }.getOrNull()
+    private fun mergeIndexedXrefs(known: List<Xref>, indexed: List<AnalysisRef>, addr: Long, outgoing: Boolean): List<Xref> {
+        if (indexed.isEmpty()) return known
+        val seen = known.mapTo(HashSet()) { if (outgoing) it.to else it.from }
+        return buildList {
+            addAll(known)
+            for (ref in indexed) {
+                val matches = if (outgoing) ref.source == addr else ref.target == addr
+                if (!matches || !seen.add(if (outgoing) ref.target else ref.source)) continue
+                val type = when (ref.kind) {
+                    "axC" -> "CALL"
+                    "axc" -> "CODE"
+                    "axi" -> "ICOD"
+                    "axj" -> "JUMP"
+                    "axd" -> "DATA"
+                    "axs" -> "STRN"
+                    else -> "NULL"
+                }
+                add(Xref(type, from = ref.source, to = ref.target))
+            }
+        }
+    }
 
-    private suspend fun R2PipeManager.ActiveTarget.describeXref(ref: Xref, addr: Long): XrefWithDisasm {
-        val op = xrefDetails("pdj 1 @ ${addr.toHexAddr()}") ?: return XrefWithDisasm(ref)
-        return XrefWithDisasm(ref, op.optString("disasm", op.optString("opcode")), op.optString("type"), op.optString("bytes"))
+    private suspend fun R2PipeManager.ActiveTarget.readXrefs(command: String, to: Long? = null): List<Xref> {
+        val rows = parseXrefRows(execute(command, markDirty = false).getOrThrow())
+        return List(rows.length()) { i ->
+            val row = rows.getJSONObject(i)
+            check(R2Sanitizer.toUnsignedLongOrNull(row.get(if (to == null) "to" else "from")) != null)
+            val ref = Xref.fromJson(row)
+            if (to == null) ref else ref.copy(to = to)
+        }
+    }
+
+    private suspend fun R2PipeManager.ActiveTarget.xrefDetails(command: String) = suspendRunCatching {
+        execute(command, markDirty = false).getOrThrow().takeUnless(String::isBlank)
+            ?.let { parseXrefRows(it).optJSONObject(0) }
+    }.getOrNull()
+
+    private suspend fun R2PipeManager.ActiveTarget.describeXref(ref: Xref, addr: Long, findFunction: Boolean): XrefWithDisasm {
+        val named = if (findFunction) {
+            val name = xrefDetails("afij @ ${addr.toHexAddr()}")?.optString("name").orEmpty()
+            if (name.isEmpty()) ref else ref.copy(fcnName = name)
+        } else ref
+        val op = xrefDetails("pdj 1 @ ${addr.toHexAddr()}") ?: return XrefWithDisasm(named)
+        return XrefWithDisasm(named, op.optString("disasm", op.optString("opcode")), op.optString("type"), op.optString("bytes"))
     }
 
     // === Function Operations ===

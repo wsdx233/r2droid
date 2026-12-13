@@ -3,16 +3,26 @@ package top.wsdx233.r2droid.util
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody
+import okio.Buffer
+import okio.BufferedSink
 import org.radare.r2pipe.kotlin.LaunchSpec
 import org.radare.r2pipe.kotlin.ProcessKiller
 import org.radare.r2pipe.kotlin.R2Pipe
 import org.radare.r2pipe.kotlin.R2PipeHttp
+import org.radare.r2pipe.kotlin.R2PipeHttpOptions
 import org.radare.r2pipe.kotlin.R2PipeLogLevel
 import org.radare.r2pipe.kotlin.R2PipeLogger
 import top.wsdx233.r2droid.BuildConfig
 import top.wsdx233.r2droid.core.data.prefs.SettingsManager
 import java.io.File
 import java.io.IOException
+import java.net.Proxy
+import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 internal object AndroidR2PipeSupport {
     val processKiller: ProcessKiller = object : ProcessKiller {
@@ -320,6 +330,73 @@ internal object AndroidR2PipeSupport {
             field.getInt(process)
         } catch (_: Exception) {
             -1
+        }
+    }
+}
+
+/** Applies local project scripts as commands without granting the HTTP server disk access. */
+internal object HttpProjectReplay {
+    private const val BATCH_BYTES = 64 * 1024
+    private const val MAX_BODY_BYTES = 128L * 1024 * 1024 // radare2's HTTP request-body limit
+    // Avoid the core's whole-command fast path for a batch beginning with a raw (') command.
+    private const val PREFIX = "# R2Droid project replay\n"
+    private val commandMediaType = "text/plain; charset=utf-8".toMediaType()
+    private val client = OkHttpClient.Builder()
+        .proxy(Proxy.NO_PROXY)
+        .connectTimeout(R2PipeHttpOptions.DEFAULT_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .readTimeout(R2PipeHttpOptions.DEFAULT_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .followRedirects(false)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    fun execute(port: Int, source: File, checkSession: () -> Unit): String {
+        val request = request(port)
+        val marker = "R2DROID_REPLAY_${UUID.randomUUID()}\n"
+        val fence = "?e ${marker.dropLast(1)}"
+        val batch = Buffer().writeUtf8(PREFIX)
+        val output = StringBuilder()
+
+        fun flush() {
+            if (batch.size == PREFIX.length.toLong()) return
+            checkSession()
+            val result = post(request, batch.writeUtf8(fence))
+            if (!result.endsWith(marker)) throw IOException("Incomplete HTTP project replay")
+            output.append(result, 0, result.length - marker.length)
+            batch.writeUtf8(PREFIX)
+        }
+
+        // GET request lines are limited to 1500 bytes. POST sends the original r2 commands,
+        // splitting only between complete lines so quoted values and long annotations survive.
+        source.bufferedReader().useLines { lines ->
+            lines.forEach { line ->
+                require('\u0000' !in line) { "Project command contains NUL" }
+                batch.writeUtf8(line).writeByte('\n'.code)
+                if (batch.size >= BATCH_BYTES) flush()
+            }
+            flush()
+        }
+        return output.toString()
+    }
+
+    fun execute(port: Int, command: String): String {
+        require('\u0000' !in command) { "Project command contains NUL" }
+        return post(request(port), Buffer().writeUtf8(command))
+    }
+
+    private fun request(port: Int) = Request.Builder().url("http://127.0.0.1:$port/cmd/")
+
+    private fun post(request: Request.Builder, commands: Buffer): String {
+        val length = commands.size
+        require(length <= MAX_BODY_BYTES) { "Project command exceeds radare2's HTTP request limit" }
+        val body = object : RequestBody() {
+            override fun contentType() = commandMediaType
+            override fun contentLength() = length
+            override fun isOneShot() = true // Never replay mutations, including on a 503 response.
+            override fun writeTo(sink: BufferedSink) = sink.write(commands, length)
+        }
+        return client.newCall(request.post(body).build()).execute().use { response ->
+            if (response.code != 200) throw IOException("HTTP ${response.code} while restoring project")
+            response.body.string()
         }
     }
 }

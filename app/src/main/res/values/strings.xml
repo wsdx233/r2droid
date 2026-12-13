@@ -50,6 +50,7 @@
     <string name="project_exit_save">Save</string>
     <string name="project_exit_minimize">Minimize</string>
     <string name="project_exit_discard">Discard</string>
+    <string name="project_discard_failed">Could not discard edits. The project is still open.</string>
     <string name="project_exit_update_title">Exit without updating?</string>
     <string name="project_exit_update_message">You have unsaved changes since the last save. Would you like to update the project before exiting?</string>
     <string name="project_exit_update">Update</string>

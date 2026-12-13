@@ -165,14 +165,17 @@ fun ProjectScreen(
         exitSaveError = null
     }
 
-    fun perform(request: CacheDiscardRequest, discardWriteCache: Boolean = false) {
+    fun perform(request: CacheDiscardRequest, discardWriteCache: Boolean = false, discardEdits: Boolean = false) {
         if (!request.isCurrent()) return
         if (request.action == SessionAction.Reconnect) {
             viewModel.reconnectCurrentSession(request.session, discardWriteCache)
             return
         }
         drawerScope.launch {
-            if (!R2PipeManager.closeSession(request.session, request.requiresActiveSession, discardWriteCache)) {
+            if (!R2PipeManager.closeSession(request.session, request.requiresActiveSession, discardWriteCache, discardEdits)) {
+                if (discardEdits && request.isCurrent()) {
+                    Toast.makeText(context, R.string.project_discard_failed, Toast.LENGTH_LONG).show()
+                }
                 return@launch
             }
             withContext(Dispatchers.IO) { AppCacheCleaner.clearAfterProjectExit(context) }
@@ -441,7 +444,7 @@ fun ProjectScreen(
                         }
                         TextButton(onClick = {
                             dismissExit()
-                            requestAction(SessionAction.Exit, session, skipCachePrompt = true)
+                            perform(CacheDiscardRequest(SessionAction.Exit, session), discardWriteCache = true, discardEdits = true)
                         }) {
                             Text(stringResource(R.string.project_exit_discard))
                         }

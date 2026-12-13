@@ -103,6 +103,58 @@ class SavedAnalysisDeviceTest {
         Unit
     }
 
+    @Test fun importReadsSavedCheckpointEvenWhileProjectHasNewerUnsavedChanges() = runBlocking {
+        assumeTrue(BuildConfig.BUNDLED_R2_AVAILABLE && !SettingsManager.useProotMode && !SettingsManager.useHttpMode)
+        R2Installer.checkAndInstall(context)
+        val repo = SavedProjectRepository(context)
+        val input = File.createTempFile("saved-import-", ".bin", context.filesDir)
+        var session: R2PipeManager.R2Session? = null
+        var id: String? = null
+        try {
+            input.writeBytes(ByteArray(128))
+            val sid = R2PipeManager.createSession(context, input.path).getOrThrow()
+            val first = checkNotNull(R2PipeManager.sessions.value[sid])
+            session = first
+            repo.saveCurrentProject(first, input.name).getOrThrow()
+            val key = checkNotNull(first.currentProjectId)
+            id = key
+            val edits = EditRecorder(checkNotNull(first.analysisIndex))
+            edits.record(ProjectEdit(ProjectEdit.Kind.FLAG_NAME, 16, "saved_flag"))
+            val checkpoint = repo.updateProject(first, key).getOrThrow()
+            assertTrue(checkpoint.localCheckpoint.isNotEmpty())
+            edits.record(ProjectEdit(ProjectEdit.Kind.FLAG_NAME, 24, "draft_flag"))
+            assertTrue(R2PipeManager.resumeProject(key, input.path))
+            assertFalse(R2PipeManager.resumeProject(key, input.path + ".other"))
+            val original = File(checkpoint.scriptPath).readText()
+            val exported = repo.withSavedScript(key) { file ->
+                assertTrue(file.readText().contains("saved_flag"))
+                assertFalse(file.readText().contains("draft_flag"))
+                file
+            }
+            assertFalse(exported.exists())
+            assertEquals(original, File(checkpoint.scriptPath).readText())
+            assertEquals(first.pipe, R2PipeManager.activeSessionPipe)
+            assertTrue(R2PipeManager.closeSession(first, true, discardEdits = true))
+            val nextId = R2PipeManager.createSession(context, input.path, currentProjectId = key).getOrThrow()
+            val next = checkNotNull(R2PipeManager.sessions.value[nextId])
+            session = next
+            val prepared = repo.prepareReplayScript(key).getOrThrow()
+            try { repo.restore(next, prepared).getOrThrow() } finally { prepared.prepared.cleanup() }
+            // User flags are global; a restored script can leave a different flagspace selected.
+            val flags = org.json.JSONArray(R2PipeManager.execute(next, "fj @F:*", markDirty = false).getOrThrow())
+            val rows = (0 until flags.length()).map(flags::getJSONObject)
+            val saved = rows.single { it.getString("name") == "saved_flag" }
+            assertEquals(16L, saved.getLong(if (saved.has("addr")) "addr" else "offset"))
+            assertFalse(rows.any { it.getString("name") == "draft_flag" })
+            assertFalse(next.isDirtyAfterSave)
+        } finally {
+            session?.let { R2PipeManager.closeSession(it, false) }
+            id?.let { repo.deleteProject(it) }
+            input.delete()
+        }
+        Unit
+    }
+
     @Test(timeout = 20_000) fun saveDuringScanKeepsBaselineAndReplaysNewReferences() = runBlocking {
         assumeTrue(BuildConfig.BUNDLED_R2_AVAILABLE && !SettingsManager.useProotMode && !SettingsManager.useHttpMode)
         R2Installer.checkAndInstall(context)

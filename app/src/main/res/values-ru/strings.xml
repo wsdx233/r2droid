@@ -50,6 +50,7 @@
     <string name="project_exit_save">Сохранить</string>
     <string name="project_exit_minimize">Свернуть</string>
     <string name="project_exit_discard">Не сохранять</string>
+    <string name="project_discard_failed">Не удалось отменить изменения. Проект остаётся открытым.</string>
     <string name="project_exit_update_title">Выйти без обновления?</string>
     <string name="project_exit_update_message">У вас есть несохраненные изменения с момента последнего сохранения. Хотите обновить проект перед выходом?</string>
     <string name="project_exit_update">Обновить</string>

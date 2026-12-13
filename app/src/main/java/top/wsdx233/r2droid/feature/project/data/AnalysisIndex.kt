@@ -25,10 +25,12 @@ internal data class AnalysisRef(val kind: String, val target: Long, val source: 
             val first = text.indexOf(' ')
             if (first !in 2..3 || !text.startsWith("ax")) return null
             val kind = text.substring(0, first)
-            if (first == 3 && kind.last() !in "Ccdis") return null
-            val second = text.indexOf(' ', first + 1)
-            if (second <= first || !text.startsWith("0x", first + 1) || !text.startsWith("0x", second + 1)) return null
-            val target = text.substring(first + 3, second).toULongOrNull(16)?.toLong() ?: return null
+            if (first == 3 && kind.last() !in "Ccdisj") return null
+            // ax* prints a space for the NULL type, whereas afi* omits the type byte.
+            val arg = if (first == 2 && text.startsWith("ax  ")) 4 else first + 1
+            val second = text.indexOf(' ', arg)
+            if (second <= arg || !text.startsWith("0x", arg) || !text.startsWith("0x", second + 1)) return null
+            val target = text.substring(arg + 2, second).toULongOrNull(16)?.toLong() ?: return null
             val source = text.substring(second + 3).toULongOrNull(16)?.toLong() ?: return null
             return AnalysisRef(kind, target, source)
         }
@@ -52,8 +54,32 @@ internal class AnalysisIndex private constructor(
     private val db: SQLiteDatabase,
     val directory: File,
     private val binary: File,
-    private val script: File
+    private val script: File,
+    val savedOnly: Boolean = false
 ) : Closeable {
+    // Export readers see committed edits only, even with a dirty live session.
+    val editFilter: String by lazy {
+        if (!savedOnly) "" else value("savedEdits").toLongOrNull()?.let { " AND sequence<=$it" }.orEmpty()
+    }
+
+    fun hasPendingEdits() = access { sql ->
+        sql.compileStatement("SELECT EXISTS(SELECT 1 FROM edit_journal WHERE sequence>(SELECT v FROM metadata WHERE k='savedEdits'))")
+            .use { it.simpleQueryForLong() != 0L }
+    } == true
+
+    @Synchronized fun publishCheckpoint(publish: () -> Unit) {
+        check(current() && reliable)
+        db.transaction {
+            EditJournal.markSaved(this)
+            publish()
+        }
+    }
+
+    fun discardEdits(): Boolean = access { sql ->
+        sql.transaction { EditJournal.discard(this) }
+        true
+    } == true
+
     val bootstrap = File(directory, "bootstrap.r2")
     val native = File(directory, "analysis.prj")
     var bootstrapMs = 0L
@@ -157,6 +183,14 @@ internal class AnalysisIndex private constructor(
         }
     }
 
+    // r2 has one type per directed pair. Insert before retiring an older classification:
+    // a replacement must get a new rowid beyond the script and native snapshot cursors.
+    private fun installReferenceTrigger() = db.execSQL("""
+        CREATE TRIGGER IF NOT EXISTS replace_xref_type AFTER INSERT ON xrefs BEGIN
+            DELETE FROM xrefs WHERE src=NEW.src AND dst=NEW.dst AND kind<>NEW.kind;
+        END
+    """)
+
     private fun insertRefs(refs: List<AnalysisRef>) {
         if (refs.isEmpty()) return
         db.compileStatement("INSERT OR IGNORE INTO xrefs(kind,dst,src) VALUES(?,?,?)").use { put ->
@@ -167,6 +201,17 @@ internal class AnalysisIndex private constructor(
                 put.executeInsert()
             }
         }
+    }
+
+    /** Only used when af created more functions than requested. Never re-export a live edit. */
+    fun unindexedEntries(entries: MutableSet<Long>) = access { sql ->
+        sql.rawQuery("SELECT addr FROM functions WHERE blocks>=0", null).use { rows ->
+            while (rows.moveToNext()) entries.remove(rows.getLong(0))
+        }
+        sql.rawQuery("SELECT address FROM edit_function_overrides", null).use { rows ->
+            while (rows.moveToNext()) entries.remove(rows.getLong(0))
+        }
+        entries
     }
 
     fun commitFunctions(completed: List<FunctionRecord>, attempted: Collection<Long>) = access {
@@ -253,6 +298,7 @@ internal class AnalysisIndex private constructor(
             execSQL("CREATE TABLE functions(addr INTEGER UNIQUE,name TEXT,size INTEGER,blocks INTEGER,signature TEXT DEFAULT '',body TEXT,saved INTEGER DEFAULT 0,tried INTEGER DEFAULT 0)")
             execSQL("CREATE TABLE xrefs(kind TEXT,dst INTEGER,src INTEGER,UNIQUE(src,dst,kind))")
             execSQL("CREATE INDEX incoming ON xrefs(dst)")
+            installReferenceTrigger()
             execSQL("CREATE TABLE basic_blocks(start INTEGER,size INTEGER,owner INTEGER,PRIMARY KEY(start,owner))")
             var functions = false
             var size = 0L
@@ -286,7 +332,7 @@ internal class AnalysisIndex private constructor(
                             }
                             functions && body.isNotEmpty() -> { body.appendLine(line); continue }
                             functions -> require(line == "fs functions" || line.isBlank())
-                            line.startsWith("ax") -> {
+                            line.startsWith("ax") || line.startsWith("'ax") -> {
                                 val ref = AnalysisRef.parse(line)
                                 if (ref != null) {
                                     refs.add(ref)
@@ -317,6 +363,25 @@ internal class AnalysisIndex private constructor(
         fun delete(context: Context, script: File) {
             val dir = directory(context, script)
             synchronized(open) { if (!open.containsKey(dir)) dir.deleteRecursively() }
+        }
+
+        /** An independent read-only handle and scratch directory; never replace the live index. */
+        fun openSaved(context: Context, binary: File, script: File, checkpoint: String, scratch: File): AnalysisIndex? {
+            val file = File(directory(context, script), "analysis.db")
+            if (!file.isFile || checkpoint.isEmpty()) return null
+            val reader = AnalysisIndex(SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY),
+                scratch, binary, script, savedOnly = true)
+            try {
+                val valid = reader.value("checkpointId") == checkpoint &&
+                    (reader.value("inputStamp") == fingerprintStamp(binary, script) ||
+                        reader.value("identity").endsWith(":${digest(binary)}:${digest(script)}"))
+                if (valid && reader.current()) return reader
+                reader.close()
+                return null
+            } catch (e: Exception) {
+                reader.close()
+                throw e
+            }
         }
 
         fun open(context: Context, binary: File, script: File, source: File, version: String,
@@ -363,6 +428,7 @@ internal class AnalysisIndex private constructor(
                     index.native.delete()
                     index.build(source, key)
                 }
+                if (valid) index.installReferenceTrigger()
                 if (reuseEdits && !known.startsWith(prefix)) {
                     index.db.transaction {
                         index.set("identity", "$prefix$hashes")
@@ -371,7 +437,7 @@ internal class AnalysisIndex private constructor(
                         index.set("snapshotRefs", "0")
                     }
                 }
-                EditJournal.createSchema(index.db)
+                EditJournal.createSchema(index.db, requiredCheckpoint.isNotEmpty())
                 index.db.execSQL("CREATE INDEX IF NOT EXISTS functions_unsigned_addr ON functions((addr < 0), addr)")
                 index.db.execSQL("CREATE INDEX IF NOT EXISTS analyzed_blocks ON functions(blocks)")
                 if (!quick || !valid) {

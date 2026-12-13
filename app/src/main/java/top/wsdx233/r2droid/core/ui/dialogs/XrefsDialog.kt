@@ -251,7 +251,7 @@ private fun XrefItem(
     // Color based on type
     val typeColor = when (xref.xref.type.uppercase()) {
         "CALL" -> Color(0xFF42A5F5) // Blue
-        "JMP", "CJMP" -> Color(0xFF66BB6A) // Green
+        "JUMP", "JMP", "CJMP" -> Color(0xFF66BB6A) // Green
         "DATA" -> Color(0xFFFFCA28) // Yellow/Orange
         "CODE" -> Color(0xFFAB47BC) // Purple
         else -> MaterialTheme.colorScheme.onSurface

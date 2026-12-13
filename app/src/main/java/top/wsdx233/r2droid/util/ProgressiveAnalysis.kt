@@ -1,7 +1,9 @@
 package top.wsdx233.r2droid.util
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -15,6 +17,7 @@ import top.wsdx233.r2droid.feature.project.data.AnalysisRef
 import top.wsdx233.r2droid.feature.project.data.EditJournal
 import top.wsdx233.r2droid.feature.project.data.FunctionRecord
 import top.wsdx233.r2droid.feature.project.data.SessionReplay
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 internal enum class AnalysisPhase { Waiting, Discovering, Scanning, Analyzing, Restoring, Complete, Failed }
@@ -47,6 +50,7 @@ internal class ProgressiveAnalysis(
     @Volatile var enabled = false
     private val full = MutableStateFlow(Status.Pending)
     val status = full.asStateFlow()
+    private val refreshAfterFull = AtomicBoolean()
     private val state = MutableStateFlow(AnalysisProgress())
     val progress = state.asStateFlow()
     private val changes = MutableStateFlow(0L)
@@ -126,6 +130,9 @@ internal class ProgressiveAnalysis(
         changed.values.toList().also { changed.clear() }
     }
 
+    // If the UI switched pipes during a full pass, the first load on return still refreshes.
+    fun consumeFullRefresh(): Boolean = refreshAfterFull.getAndSet(false)
+
     // af, the detail read and its checkpoint share one pipe admission. No user rename can be
     // overwritten between an existence check and af. On cancellation retry the uncommitted item.
     private fun analyze(address: Long, run: (String) -> String, foreground: Boolean): FunctionRecord? {
@@ -134,16 +141,75 @@ internal class ProgressiveAnalysis(
         val before = run("afij @ $hex").trim()
         if (before != "[]" && before.isNotEmpty()) return null
         run(localFunctionCommand(hex))
+        return captureFunction(hex, run, foreground)
+    }
+
+    private fun captureFunction(hex: String, run: (String) -> String, foreground: Boolean): FunctionRecord? {
         val json = R2Sanitizer.parseJsonArray(run("afij @ $hex")).optJSONObject(0) ?: return null
         val start = R2Sanitizer.toUnsignedLongOrNull(json.opt("addr") ?: json.opt("offset")) ?: return null
         val row = FunctionEntity(start, json.optString("name"), json.optLong("size"), json.optInt("nbbs"), json.optString("signature"))
-        val body = if (index != null || foreground) run("afi* @ $hex") else ""
+        val body = if (index != null || foreground) functionScript(R2Sanitizer.formatHexAddress(start), run) else ""
         if (body.isBlank()) index?.requireFullSave()
         val result = FunctionRecord(row, body)
         val calls = if (foreground) body.lineSequence().mapNotNull { AnalysisRef.parse(it) }
             .filter { it.kind == "axC" }.map { it.target }.take(32).toList() else emptyList()
         record(result, calls, foreground)
         return result
+    }
+
+    // r2 6.2.6 emits both JUMP and NULL as 'ax in afi*. Only consult the typed list when
+    // necessary, and only replace validated address pairs, never execute text from JSON.
+    private fun functionScript(hex: String, run: (String) -> String): String {
+        val body = run("afi* @ $hex")
+        if (!body.contains("'ax ") || index == null) return body
+        val refs = R2Sanitizer.parseJsonArray(run("axffj @ $hex"))
+        val jumps = HashSet<AnalysisRef>()
+        for (i in 0 until refs.length()) {
+            val ref = refs.getJSONObject(i)
+            if (ref.optString("type") != "JUMP") continue
+            val target = ref.optUnsignedLongOrNull("ref") ?: continue
+            val source = ref.optUnsignedLongOrNull("at") ?: continue
+            jumps.add(AnalysisRef("ax", target, source))
+        }
+        if (jumps.isEmpty()) return body
+        return body.lineSequence().joinToString("\n") { line ->
+            if (line.startsWith("'ax ") && AnalysisRef.parse(line)?.let(jumps::contains) == true) "'axj" + line.drop(3) else line
+        }
+    }
+
+    // Even at anal.depth=1, af can create additional functions (notably tail calls). Count
+    // once per batch and only enumerate addresses on a discrepancy. Keep the entire delta
+    // under the pipe lock, including finished work when a pause interrupts the batch.
+    private fun analyzeBatch(
+        batch: List<Long>, run: (String) -> String, foreground: Boolean, epoch: Long, done: MutableList<Long>
+    ): Int {
+        val db = index
+        val count = if (db != null) run("aflc").trim().toIntOrNull() else null
+        val records = mutableListOf<FunctionRecord>()
+        val start = System.nanoTime()
+        for (address in batch) {
+            if (epoch != interrupts.get() || !pending || (!foreground && state.value.paused)) break
+            analyze(address, run, foreground)?.let(records::add)
+            done.add(address)
+            if (System.nanoTime() - start > 35_000_000L) break
+        }
+        if (db != null && done.isNotEmpty()) {
+            val after = run("aflc").trim().toIntOrNull()
+            if (count == null || after == null) {
+                db.requireFullSave()
+            } else if (after - count != records.size) {
+                val entries = run("aflq").lineSequence().mapNotNull { it.trim().removePrefix("0x").toULongOrNull(16)?.toLong() }
+                    .toMutableSet()
+                records.forEach { entries.remove(it.row.addr) }
+                db.unindexedEntries(entries)?.forEach { addr ->
+                    val extra = captureFunction(R2Sanitizer.formatHexAddress(addr), run, false)
+                    if (extra?.row?.addr == addr) records.add(extra)
+                }
+                if (after - count != records.size) db.requireFullSave()
+            }
+            db.commitFunctions(records.filter { it.body.isNotBlank() }, done)
+        }
+        return records.size
     }
 
     suspend fun ensureFunction(address: Long) {
@@ -153,11 +219,8 @@ internal class ProgressiveAnalysis(
         transaction { run ->
             replay?.ensureFunction(address, run)
             if (pending) {
-                val record = analyze(address, run, true)
-                if (record != null && epoch == interrupts.get()) {
-                    if (record.body.isNotBlank()) index?.commitFunctions(listOf(record), listOf(address))
-                    state.update { it.copy(analyzed = it.analyzed + 1) }
-                }
+                val added = analyzeBatch(listOf(address), run, true, epoch, mutableListOf())
+                if (added != 0) state.update { it.copy(analyzed = it.analyzed + added) }
             }
         }
     }
@@ -190,7 +253,9 @@ internal class ProgressiveAnalysis(
     // Can start immediately, before section enumeration or any Room list has completed.
     suspend fun restorePending(available: () -> Boolean, throttled: () -> Boolean) = worker.withLock {
         drainReplay(available, throttled)
-        if (available() && !pending && replay?.active != true) publish(AnalysisPhase.Complete)
+        if (available() && (!enabled || full.value == Status.Complete) && replay?.active != true) {
+            publish(AnalysisPhase.Complete)
+        }
     }
 
     private suspend fun drainReplay(available: () -> Boolean, throttled: () -> Boolean) {
@@ -288,24 +353,17 @@ internal class ProgressiveAnalysis(
                         publish(AnalysisPhase.Analyzing)
                         val batch = if (urgent != null) listOf(urgent) else candidates.take(if (state.value.accelerated) 24 else 8)
                         val done = mutableListOf<Long>()
-                        val records = mutableListOf<FunctionRecord>()
+                        var added = 0
                         transaction { run ->
-                            val start = System.nanoTime()
-                            for (address in batch) {
-                                if (epoch != interrupts.get() || !pending || state.value.paused) break
-                                analyze(address, run, false)?.let(records::add)
-                                done.add(address)
-                                if (System.nanoTime() - start > 35_000_000L) break
-                            }
-                            if (epoch == interrupts.get()) {
-                                index?.commitFunctions(records.filter { it.body.isNotBlank() }, done)
-                            }
+                            added = analyzeBatch(batch, run, false, epoch, done)
                         }.getOrThrow()
                         if (epoch == interrupts.get()) {
                             attempted.addAll(done)
                             synchronized(candidates) { for (address in done) candidates.remove(address) }
-                            state.update { it.copy(analyzed = it.analyzed + records.size) }
-                            if (records.isNotEmpty()) changes.update { it + 1 }
+                        }
+                        if (added != 0) {
+                            state.update { it.copy(analyzed = it.analyzed + added) }
+                            changes.update { it + 1 }
                         }
                     }
                 }
@@ -355,21 +413,27 @@ internal class ProgressiveAnalysis(
         return added
     }
 
-    suspend fun runFull(analyze: suspend () -> Unit) {
+    suspend fun runFull(onFinished: () -> Unit = {}, analyze: suspend () -> Unit) {
         val previous = full.value
         if (!enabled || previous == Status.Running || previous == Status.Complete ||
             !full.compareAndSet(previous, Status.Running)) return
         val epoch = interrupts.get()
+        var completed = false
         try {
             analyze()
-            if (interrupts.get() == epoch) {
-                full.value = Status.Complete
+            currentCoroutineContext().ensureActive()
+            completed = interrupts.get() == epoch
+            if (completed) {
                 state.update { it.copy(phase = AnalysisPhase.Complete, paused = false, pending = 0,
                     restored = it.toRestore, completionDismissed = false) }
             }
         } finally {
-            full.compareAndSet(Status.Running, Status.Failed)
-            changes.update { it + 1 }
+            // A full refresh supersedes deltas from before the full pass. Later batches still
+            // publish ordinary deltas, even when the full pass failed or was canceled.
+            synchronized(changed) { changed.clear() }
+            refreshAfterFull.set(true)
+            full.value = if (completed) Status.Complete else Status.Failed
+            onFinished()
         }
     }
 }

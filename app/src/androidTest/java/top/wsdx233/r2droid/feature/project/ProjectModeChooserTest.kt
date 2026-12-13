@@ -67,6 +67,54 @@ class ProjectModeChooserTest {
         compose.runOnIdle { assertEquals(listOf(ProjectMode.SCRIPT), confirmed) }
     }
 
+    @Test fun tappingAnOpenFastProjectResumesItsSessionWithoutAnotherRestore() = runBlocking {
+        assumeTrue(BuildConfig.BUNDLED_R2_AVAILABLE && !SettingsManager.useProotMode && !SettingsManager.useHttpMode)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        R2Installer.checkAndInstall(context)
+        val repo = SavedProjectRepository(context)
+        val binary = File.createTempFile("resume-", ".bin", context.filesDir)
+        val previousFile = R2PipeManager.pendingFilePath
+        val previousRestore = R2PipeManager.pendingProjectRestore
+        val previousSave = R2PipeManager.pendingAutoSaveProject
+        var session: R2PipeManager.R2Session? = null
+        var other: R2PipeManager.R2Session? = null
+        try {
+            binary.writeBytes(ByteArray(128))
+            val sid = R2PipeManager.createSession(context, binary.path).getOrThrow()
+            val first = checkNotNull(R2PipeManager.sessions.value[sid])
+            session = first
+            repo.saveCurrentProject(first, binary.name).getOrThrow()
+            val saved = repo.updateProject(first, checkNotNull(first.currentProjectId)).getOrThrow()
+            check(saved.localCheckpoint.isNotBlank())
+            val another = R2PipeManager.createSession(context, binary.path).getOrThrow()
+            other = checkNotNull(R2PipeManager.sessions.value[another])
+            var navigated by mutableStateOf(false)
+            compose.setContent {
+                R2droidTheme(darkTheme = false, dynamicColor = false) {
+                    HomeScreen(onNavigateToProject = { navigated = true }, onNavigateToAbout = {},
+                        onNavigateToSettings = {}, onNavigateToFeatures = {}, onNavigateToProotSetup = {})
+                }
+            }
+            compose.waitUntil(5_000) { compose.onAllNodesWithText(binary.name).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText(binary.name).performClick()
+            compose.waitUntil(5_000) { navigated }
+            assertEquals(first.pipe, R2PipeManager.activeSessionPipe)
+            assertEquals(null, R2PipeManager.pendingProjectRestore)
+            assertEquals(null, R2PipeManager.pendingFilePath)
+        } finally {
+            other?.let { R2PipeManager.closeSession(it, false) }
+            session?.let { current ->
+                R2PipeManager.closeSession(current, false)
+                current.currentProjectId?.let { repo.deleteProject(it) }
+            }
+            R2PipeManager.pendingFilePath = previousFile
+            R2PipeManager.pendingProjectRestore = previousRestore
+            R2PipeManager.pendingAutoSaveProject = previousSave
+            binary.delete()
+        }
+        Unit
+    }
+
     @Test fun savedScriptOpensWithoutChooserAndSettingsStartOnSavedMode() = runBlocking {
         assumeTrue(BuildConfig.BUNDLED_R2_AVAILABLE && !SettingsManager.useProotMode && !SettingsManager.useHttpMode)
         val context = InstrumentationRegistry.getInstrumentation().targetContext

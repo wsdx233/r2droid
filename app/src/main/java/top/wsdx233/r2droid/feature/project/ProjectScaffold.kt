@@ -1249,7 +1249,17 @@ fun ProjectScaffold(
             )
 
             if (progressiveAnalysis != null && progressiveProgress != null) {
-                ProgressiveAnalysisStatus(progressiveAnalysis, progressiveProgress)
+                val project = uiState as? ProjectUiState.Success
+                val retrySections = project?.sections == null && project?.sectionsSyncFailed == true
+                val retryFunctions = project?.functions == null && project?.functionsSyncFailed == true
+                ProgressiveAnalysisStatus(
+                    progressiveAnalysis,
+                    progressiveProgress,
+                    onRetryPreparation = if (retrySections || retryFunctions) ({
+                        if (retrySections) viewModel.loadSections(forceRefresh = true)
+                        if (retryFunctions) viewModel.loadFunctions(forceRefresh = true)
+                    }) else null
+                )
             }
 
             AnimatedVisibility(visible = showBusy) {

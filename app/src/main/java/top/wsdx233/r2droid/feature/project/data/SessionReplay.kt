@@ -9,7 +9,12 @@ import top.wsdx233.r2droid.util.ProgressiveAnalysis
 import top.wsdx233.r2droid.util.R2Sanitizer
 
 /** One cursor per pipe. Every method issuing commands runs inside its session's mutex. */
-internal class SessionReplay(private val index: AnalysisIndex, val nativeRefs: Boolean, scriptBase: Boolean = false) {
+internal class SessionReplay(
+    private val index: AnalysisIndex,
+    val nativeRefs: Boolean,
+    scriptBase: Boolean = false,
+    private val replayScript: ((File) -> String)? = null
+) {
     var nativeFunctions = 0
         private set
     private val lastFunction = index.maximumRow("functions", "blocks>=0")
@@ -30,7 +35,7 @@ internal class SessionReplay(private val index: AnalysisIndex, val nativeRefs: B
     var onComplete: (() -> Unit)? = null
     // Only edits predating this pipe need replay. Live edits were applied after materialization.
     private val edited = index.access<Set<Long>> { db ->
-        db.rawQuery("SELECT DISTINCT function_addr FROM edit_journal WHERE function_addr IS NOT NULL", null).use { c ->
+        db.rawQuery("SELECT DISTINCT function_addr FROM edit_journal WHERE function_addr IS NOT NULL${index.editFilter}", null).use { c ->
             buildSet { while (c.moveToNext()) add(c.getLong(0)) }
         }
     } ?: error("Cannot read project edits")
@@ -47,19 +52,36 @@ internal class SessionReplay(private val index: AnalysisIndex, val nativeRefs: B
     fun restoreNewEdits(command: (String) -> String) {
         val newEntries = index.access { db ->
             db.rawQuery("""SELECT DISTINCT function_addr FROM edit_journal
-                WHERE function_addr IS NOT NULL AND NOT EXISTS
+                WHERE function_addr IS NOT NULL${index.editFilter} AND NOT EXISTS
                 (SELECT 1 FROM functions WHERE addr=function_addr AND blocks>=0)""", null).use { c ->
                 buildList<Long> { while (c.moveToNext()) add(c.getLong(0)) }
             }
-        }.orEmpty()
+        } ?: error("Cannot read project edits")
         for (address in newEntries) {
-            if (EditJournal.isFunctionDeleted(index, address)) continue
+            if (!index.savedOnly && EditJournal.isFunctionDeleted(index, address)) continue
             command(ProgressiveAnalysis.localFunctionCommand(R2Sanitizer.formatHexAddress(address)))
             EditJournal.replayFunction(index, address, command)
         }
     }
 
-    private data class UnitOfWork(val id: Long, val addr: Long, val body: String)
+    private data class UnitOfWork(val id: Long, val addr: Long, val body: String, val jump: AnalysisRef? = null)
+
+    // In 6.2.6 even an explicit axj command creates a NULL ref. Merge just these typed
+    // edges via the data-only project format, also for checkpoints without a base image.
+    private fun loadJumps(jumps: Sequence<AnalysisRef>, command: (String) -> String): Boolean {
+        if (replayScript != null) return false // A sandboxed HTTP server cannot open local images.
+        val image = ReplayImage()
+        for (ref in jumps) if (!image.addJump(ref.source, ref.target)) return false
+        if (image.empty || !command("prj?").contains("prj load")) return false
+        image.write(binaryBatch)
+        return ReplayImage.load(binaryBatch, command)
+    }
+
+    fun materializeReferences(refs: List<AnalysisRef>, command: (String) -> String) {
+        val loaded = refs.any { it.kind == "axj" } && loadJumps(refs.asSequence().filter { it.kind == "axj" }, command)
+        val remaining = if (loaded) refs.filterNot { it.kind == "axj" } else refs
+        if (remaining.isNotEmpty()) command(remaining.joinToString(";") { it.command() })
+    }
 
     private fun execute(rows: List<UnitOfWork>, command: (String) -> String, functions: Boolean) {
         if (rows.isEmpty()) return
@@ -76,15 +98,23 @@ internal class SessionReplay(private val index: AnalysisIndex, val nativeRefs: B
                     rows
                 }
             }
+        } else if (!functions && rows.any { it.jump != null } && loadJumps(rows.asSequence().mapNotNull { it.jump }, command)) {
+            rows.filter { it.jump == null }
         } else rows
         if (remaining.isNotEmpty()) {
             scratch.bufferedWriter().use { out ->
                 if (functions) out.appendLine("fs+functions")
-                remaining.forEach { out.appendLine(it.body) }
+                for (row in remaining) {
+                    if (functions && nativeRefs && row.id <= savedThrough) {
+                        // Replaying afi*'s lossy ax commands would overwrite the loaded types.
+                        for (line in row.body.lineSequence()) if (AnalysisRef.parse(line) == null) out.appendLine(line)
+                    } else out.appendLine(row.body)
+                }
                 if (functions) out.appendLine("fs-")
                 out.appendLine("?e R2DROID_BATCH_END")
             }
-            check(command("'. ${scratch.absolutePath}").trimEnd().endsWith("R2DROID_BATCH_END")) { "Incomplete analysis replay" }
+            val result = replayScript?.invoke(scratch) ?: command("'. ${scratch.absolutePath}")
+            check(result.trimEnd().endsWith("R2DROID_BATCH_END")) { "Incomplete analysis replay" }
         }
         if (functions && edited.isNotEmpty()) rows.forEach {
             if (it.addr in edited) EditJournal.replayFunction(index, it.addr, command)
@@ -164,7 +194,7 @@ internal class SessionReplay(private val index: AnalysisIndex, val nativeRefs: B
                     buildList<UnitOfWork> {
                         while (c.moveToNext()) {
                             val ref = AnalysisRef(c.getString(1), c.getLong(2), c.getLong(3))
-                            add(UnitOfWork(c.getLong(0), ref.source, ref.command()))
+                            add(UnitOfWork(c.getLong(0), ref.source, ref.command(), ref.takeIf { it.kind == "axj" }))
                         }
                     }
                 }
@@ -208,8 +238,8 @@ internal suspend fun prepareIndexedReferences(address: Long) {
         var offset = 0
         while (offset < rows.size && session.replay?.active == true && session.analysisIndex === index) {
             val end = minOf(rows.size, offset + 64)
-            val command = rows.subList(offset, end).joinToString(";") { it.command() }
-            if (R2PipeManager.analysisTransaction(session) { it(command) }.isFailure) return@withContext
+            val group = rows.subList(offset, end)
+            if (R2PipeManager.analysisTransaction(session) { replay.materializeReferences(group, it) }.isFailure) return@withContext
             offset = end
         }
     }

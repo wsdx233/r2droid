@@ -1,37 +1,36 @@
 package top.wsdx233.r2droid.util
 
 import android.content.Context
+import android.util.LruCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.radare.r2pipe.kotlin.R2PipeLogger
 import org.radare.r2pipe.kotlin.R2PipeSession
 import org.json.JSONObject
 import top.wsdx233.r2droid.R
 import top.wsdx233.r2droid.core.data.prefs.SettingsManager
 import top.wsdx233.r2droid.feature.disasm.data.SessionAddressLayout
 import top.wsdx233.r2droid.feature.project.data.AnalysisIndex
+import top.wsdx233.r2droid.feature.project.data.AnalysisRef
 import top.wsdx233.r2droid.feature.project.data.SessionReplay
 import top.wsdx233.r2droid.core.data.model.ProjectMode
 import top.wsdx233.r2droid.core.data.model.RestoreMetrics
+import top.wsdx233.r2droid.core.data.model.Xref
 import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -89,7 +88,8 @@ object R2PipeManager {
         @Volatile var currentProjectId: String? = null,
         @Volatile var isDirtyAfterSave: Boolean = false,
         @Volatile internal var cachedSections: List<top.wsdx233.r2droid.core.data.model.Section>? = null,
-        internal val disasmLayout: SessionAddressLayout = SessionAddressLayout()
+        internal val disasmLayout: SessionAddressLayout = SessionAddressLayout(),
+        internal val openXrefPipe: ((R2PipeLogger) -> R2PipeSession)? = null
     ) {
         internal val supportsProjectDatabase: Boolean
             get() = projectPath?.startsWith('/') == true && customCommand == null && !isHttpMode &&
@@ -112,7 +112,7 @@ object R2PipeManager {
     // manager entry points may use the raw transport; they serialize on the session mutex.
     private class ManagedPipe(val transport: R2PipeSession) : R2PipeSession {
         @Volatile var lease: EsilLease? = null
-        val scannedXrefs = ConcurrentHashMap.newKeySet<Long>()
+        val scannedXrefs = LruCache<Long, List<Xref>>(32)
         override fun isRunning(): Boolean = transport.isRunning()
         override fun cmd(command: String): String = rejectDirectAccess()
         override fun cmdStream(command: String): InputStream = rejectDirectAccess()
@@ -192,24 +192,32 @@ object R2PipeManager {
 
         fun isCurrent(): Boolean = isCurrentConnectedSession(session, generation)
 
-        val canScanXrefs: Boolean get() = !session.isHttpMode && !session.isFridaSession &&
-            session.managedPipe.lease == null && session.progressiveAnalysis.needsXrefScan
+        fun canScanXrefs(address: Long): Boolean = address != 0L && address != -1L && session.openXrefPipe != null &&
+            !session.isHttpMode && !session.isFridaSession && session.managedPipe.lease == null &&
+            session.progressiveAnalysis.needsXrefScan
 
-        fun hasScannedXrefs(address: Long) = address in session.managedPipe.scannedXrefs
+        fun cachedXrefs(address: Long): List<Xref>? = session.managedPipe.scannedXrefs.get(address)
 
-        suspend fun scanXrefs(address: Long): Boolean = withAnalysisLock(session, generation) {
-            if (hasScannedXrefs(address)) return@withAnalysisLock true
-            if (!canScanXrefs) return@withAnalysisLock false
+        suspend fun indexedXrefs(address: Long): List<AnalysisRef> = withContext(Dispatchers.IO) {
+            val replay = session.replay ?: return@withContext emptyList()
+            if (!isCurrent() || !replay.active || replay.nativeRefs && replay.referencesComplete) return@withContext emptyList()
+            session.analysisIndex?.references(address).orEmpty()
+        }
+
+        suspend fun scanXrefs(address: Long): List<Xref>? = withAnalysisLock(session, generation) {
+            cachedXrefs(address)?.let { return@withAnalysisLock it }
+            if (!canScanXrefs(address)) return@withAnalysisLock null
+            val open = checkNotNull(session.openXrefPipe)
+            val path = checkNotNull(session.projectPath)
             val analysis = session.progressiveAnalysis
             val epoch = analysis.interruptEpoch
-            val command = "/r ${R2Sanitizer.formatHexAddress(address)} " +
-                "@e:search.in=bin.sections.x,search.from=-1,search.to=-1,search.maxhits=0"
-            scanAndDrain(session, command)
+            val configuration = xrefScanConfiguration(path) { pipeCmd(session, it) }
+            val hits = scanIsolatedXrefs(path, address, configuration, open)
             currentCoroutineContext().ensureActive()
-            if (analysis.interruptEpoch != epoch || !isCurrent()) return@withAnalysisLock false
-            session.managedPipe.scannedXrefs.add(address)
-            true
-        }.getOrDefault(false)
+            if (analysis.interruptEpoch != epoch || !isCurrent()) return@withAnalysisLock null
+            session.managedPipe.scannedXrefs.put(address, hits)
+            hits
+        }.getOrNull()
 
         suspend fun execute(
             command: String,
@@ -305,6 +313,31 @@ object R2PipeManager {
     internal suspend fun <T> analysisTransaction(session: R2Session, block: ((String) -> String) -> T): Result<T> =
         withAnalysisLock(session, sessionId) { block { pipeCmd(session, it) } }
 
+    /** The caller already holds the session lock when it supplies an analysis command callback. */
+    internal fun replayProjectScript(session: R2Session, source: File, command: (String) -> String): String {
+        val port = session.httpPort
+        return if (port != null) {
+            HttpProjectReplay.execute(port, source) { checkProjectReplaySession(session) }
+        } else {
+            require(source.absolutePath.none { it == '\n' || it == '\r' || it == '\u0000' })
+            command("'. ${source.absolutePath}")
+        }
+    }
+
+    internal suspend fun replayProjectScript(session: R2Session, source: File): Result<String> =
+        analysisTransaction(session) { command -> replayProjectScript(session, source, command) }
+
+    /** Checkpoint edits can be too long for radare2's HTTP GET request line. */
+    internal fun replayProjectCommand(session: R2Session, command: String, stdioCommand: (String) -> String): String {
+        val port = session.httpPort ?: return stdioCommand(command)
+        checkProjectReplaySession(session)
+        return HttpProjectReplay.execute(port, command)
+    }
+
+    private fun checkProjectReplaySession(session: R2Session) {
+        check(session.isConnected.get() && pipeIsRunning(session)) { "Analysis session is unavailable" }
+    }
+
     private suspend fun <T> withAnalysisLock(session: R2Session, generation: Int, block: suspend () -> T): Result<T> {
         return withContext(Dispatchers.IO) {
             session.mutex.withLock {
@@ -320,27 +353,6 @@ object R2PipeManager {
                     Result.failure(e)
                 }
             }
-        }
-    }
-
-    // Arm cancellation only after /r was written. Keep the mutex until BOTH the NUL frame
-    // and any in-flight SIGINT delivery finish, so the next command cannot receive our signal.
-    private suspend fun scanAndDrain(session: R2Session, command: String) = coroutineScope {
-        ensureActive()
-        val response = StdioResponseStream(pipeCmdStream(session, command))
-        val draining = AtomicBoolean(true)
-        val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                awaitCancellation()
-            } finally {
-                if (draining.get() && session.isConnected.get()) session.managedPipe.transport.interrupt()
-            }
-        }
-        try {
-            response.close() // /r writes native xrefs; its textual output is not needed.
-        } finally {
-            draining.set(false)
-            watcher.cancel()
         }
     }
 
@@ -497,7 +509,15 @@ object R2PipeManager {
             isFridaSession = isFrida,
             jobScope = scope,
             currentProjectId = currentProjectId,
-            isDirtyAfterSave = isDirtyAfterSave
+            isDirtyAfterSave = isDirtyAfterSave,
+            openXrefPipe = if (!useHttp && !isFrida && !writeCacheEnabled && rawArgs == null && flags.isBlank() &&
+                filePath != null && File(filePath).isAbsolute
+            ) {
+                { logger ->
+                    check(!SettingsManager.useProotMode || SettingsManager.prootBuildMode != "custom")
+                    AndroidR2PipeSupport.openStdio(appCtx, filePath, flags = "-N", logger = logger)
+                }
+            } else null
         )
 
         if (!pipeIsRunning(session)) {
@@ -689,6 +709,13 @@ object R2PipeManager {
         return createSessionInternal(context = context, rawArgs = rawArgs)
     }
 
+    internal fun resumeProject(projectId: String, binaryPath: String): Boolean = synchronized(sessionsLock) {
+        val session = _sessions.value.values.firstOrNull {
+            it.currentProjectId == projectId && it.projectPath == binaryPath && it.isConnected.get() && pipeIsRunning(it)
+        } ?: return@synchronized false
+        activeSessionPipe === session.pipe || switchActiveSession(session.sessionId)
+    }
+
     fun switchActiveSession(id: String): Boolean = synchronized(sessionsLock) {
         val target = _sessions.value[id] ?: return@synchronized false
         _activeSessionId.value = id
@@ -701,12 +728,20 @@ object R2PipeManager {
     internal suspend fun closeSession(
         session: R2Session,
         requireActive: Boolean,
-        discardWriteCache: Boolean = false
+        discardWriteCache: Boolean = false,
+        discardEdits: Boolean = false
     ): Boolean = withContext(Dispatchers.IO) {
-        val detached = synchronized(sessionsLock) {
-            (!session.writeCacheEnabled || discardWriteCache) &&
-                (!requireActive || activeSessionPipe === session.pipe) && detachSession(session)
-        }
+        fun allowed() = (!session.writeCacheEnabled || discardWriteCache) &&
+            (!requireActive || activeSessionPipe === session.pipe) && isRegistered(session)
+
+        val detached = if (discardEdits && session.analysisIndex != null) {
+            // Serialize the explicit rollback with edits and saves. No disk I/O under sessionsLock.
+            session.mutex.withLock {
+                if (!synchronized(sessionsLock) { allowed() }) return@withLock false
+                if (session.analysisIndex?.discardEdits() == false) return@withLock false
+                detachSession(session)
+            }
+        } else synchronized(sessionsLock) { allowed() && detachSession(session) }
         if (detached) {
             closeSessionPipe(session, force = session.managedPipe.lease != null)
         }
@@ -847,7 +882,7 @@ object R2PipeManager {
                     val index = if (markDirty && owner == null) session.analysisIndex else null
                     val revision = index?.editRevision
                     val result = try { run() } finally {
-                        if (markDirty && owner == null) session.managedPipe.scannedXrefs.clear()
+                        if (markDirty && owner == null) session.managedPipe.scannedXrefs.evictAll()
                         if (index != null && revision == index.editRevision) index.requireFullSave()
                     }
                     if (markDirty && owner == null) synchronized(sessionsLock) {

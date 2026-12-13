@@ -5,6 +5,8 @@ import android.util.AtomicFile
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -17,7 +19,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import top.wsdx233.r2droid.core.data.model.SavedProject
 import top.wsdx233.r2droid.feature.annotations.replayableFormatDeclarations
+import top.wsdx233.r2droid.util.AndroidR2PipeSupport
 import top.wsdx233.r2droid.util.ProjectFileUtils
+import top.wsdx233.r2droid.util.R2CommandConsole
 import top.wsdx233.r2droid.util.R2PipeManager
 import java.io.BufferedReader
 import java.io.File
@@ -147,6 +151,7 @@ class SavedProjectRepository @Inject constructor(@ApplicationContext private val
                 try {
                     val replay = index.restore(command)
                     session.analysisIndex = index
+                    session.isDirtyAfterSave = index.hasPendingEdits()
                     session.progressiveAnalysis.startReplay(replay)
                     if (index.snapshotRejected) reason = RestoreFallback.SNAPSHOT_INVALID
                 } catch (e: Exception) {
@@ -157,10 +162,17 @@ class SavedProjectRepository @Inject constructor(@ApplicationContext private val
             }
             if (session.replay == null) {
                 index.use {
-                    command("'. ${source.absolutePath}")
+                    R2PipeManager.replayProjectScript(session, source, command)
                     // A local checkpoint may be newer than PS. Never silently discard it when
                     // switching modes or recovering from a failed acceleration attempt.
-                    if (it != null) SessionReplay(it, false, scriptBase = true).mergeCheckpoint(command)
+                    if (it != null) {
+                        val load: ((File) -> String)? = if (session.isHttpMode) {
+                            { file -> R2PipeManager.replayProjectScript(session, file, command) }
+                        } else null
+                        SessionReplay(it, false, scriptBase = true, replayScript = load).mergeCheckpoint { cmd ->
+                            R2PipeManager.replayProjectCommand(session, cmd, command)
+                        }
+                    }
                 }
             }
             val ready = System.nanoTime()
@@ -315,7 +327,7 @@ class SavedProjectRepository @Inject constructor(@ApplicationContext private val
                                 val updated = project.copy(
                                     lastModified = System.currentTimeMillis(), localCheckpoint = key, projectMode = mode
                                 )
-                                writeProject(root, updated, knownProjects)
+                                index.publishCheckpoint { writeProject(root, updated, knownProjects) }
                                 R2PipeManager.recordProjectSave(session, projectId, project.binaryPath)
                                 updated
                             }
@@ -454,6 +466,52 @@ class SavedProjectRepository @Inject constructor(@ApplicationContext private val
             }
         }
 
+    /** Resolve by ID at load time. Never import a stale baseline when a checkpoint is required. */
+    internal suspend fun <T> withSavedScript(projectId: String, consume: (File) -> T): T = withContext(Dispatchers.IO) {
+        projectFilesMutex.withLock {
+            val root = projectsDir
+            val project = readIndex(root).find { it.id == projectId }?.let { resolveScriptPath(root, it) }
+                ?: error("Project not found: $projectId")
+            val script = File(project.scriptPath)
+            val temp = File(context.cacheDir, RESTORE_TEMP_DIR)
+            val scratch = File(temp, UUID.randomUUID().toString())
+            check(scratch.mkdirs()) { "Could not create project export directory" }
+            try {
+                val source = File(scratch, "static.r2")
+                script.bufferedReader().use { input ->
+                    source.bufferedWriter().use { writeProjectReplay(input, it, staticOnly = true) }
+                }
+                if (project.localCheckpoint.isEmpty()) return@withLock consume(source)
+                val merged = File(scratch, SCRIPT_FILENAME)
+                val job = currentCoroutineContext()
+                val reader = AnalysisIndex.openSaved(context, File(project.binaryPath), script, project.localCheckpoint, scratch)
+                    ?: error(context.getString(R.string.project_fast_data_missing))
+                reader.use { index ->
+                    // Keep this pipe out of the drawer and independent of the selected session.
+                    val console = R2CommandConsole(AndroidR2PipeSupport.logger(TAG))
+                    require(source.absolutePath.none { it.isISOControl() })
+                    AndroidR2PipeSupport.openStdio(context, project.binaryPath, logger = console).use { pipe ->
+                        pipe.cmd("e scr.color=false")
+                        console.execute(pipe, "'. ${source.absolutePath}").checkedStdout()
+                        SessionReplay(index, false, scriptBase = true).mergeCheckpoint { cmd ->
+                            job.ensureActive()
+                            console.execute(pipe, cmd).checkedStdout()
+                        }
+                        job.ensureActive()
+                        val formats = pipe.cmd("pf.")
+                        pipe.cmdStream("PS /dev/stdout").use { replay ->
+                            merged.bufferedWriter().use {
+                                writeProjectReplay(replay.bufferedReader(), it, formats = formats, staticOnly = true)
+                            }
+                        }
+                    }
+                }
+                consume(merged)
+            } finally {
+                scratch.deleteRecursively()
+            }
+        }
+    }
 
     /** Returns true if an original legacy project script (either untouched or backed up) is available. */
     suspend fun hasOriginalLegacyScript(projectId: String): Boolean = withContext(Dispatchers.IO) {
@@ -767,7 +825,8 @@ internal fun writeProjectReplay(
     reader: BufferedReader,
     writer: Writer,
     sourceFd: Int? = null,
-    formats: String = ""
+    formats: String = "",
+    staticOnly: Boolean = false
 ): ProjectReplayReport {
     val header = reader.readLine()
     check(header?.startsWith(PS_HEADER) == true) { "Failed to save analysis script" }
@@ -793,8 +852,16 @@ internal fun writeProjectReplay(
     var filteredLegacyPatches = false
     var filteredLegacyCacheOptions = false
     var beforeAnalysis = true
+    var skippingRegisters = false
     while (true) {
         val line = reader.readLine() ?: break
+        // PS emits the source process's register flags and aer assignments (including
+        // architecture-specific scratch registers). Never transfer those to a static
+        // import pipe or the rebased destination. Ordinary project saves keep them.
+        if (staticOnly) {
+            if (line.startsWith("# ")) skippingRegisters = line == "# registers"
+            if (skippingRegisters) continue
+        }
         val isFirst = firstBodyLine
         if (firstBodyLine) firstBodyLine = false
 

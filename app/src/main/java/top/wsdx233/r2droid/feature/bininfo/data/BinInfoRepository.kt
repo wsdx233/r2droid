@@ -228,8 +228,28 @@ private fun R2PipeManager.R2Session.listIndex(): AnalysisIndex? =
 private inline fun <T : Any> AnalysisIndex.readListCache(crossinline read: (SQLiteDatabase) -> T?): T? =
     access { Result.success(read(it)) }?.getOrNull()
 
-private fun R2PipeManager.R2Session.requireActiveListSession() {
-    check(R2PipeManager.activeSessionPipe === pipe && isConnected.get()) { "Session changed during binary list sync" }
+internal class InactiveListSession : IllegalStateException("Session changed during binary list sync")
+
+private fun R2PipeManager.R2Session.isActiveListSession(generation: Int): Boolean =
+    R2PipeManager.activeSessionPipe === pipe && isConnected.get() && R2PipeManager.sessionId == generation
+
+private fun R2PipeManager.R2Session.requireActiveListSession(generation: Int = R2PipeManager.sessionId) {
+    if (!isActiveListSession(generation)) throw InactiveListSession()
+}
+
+internal suspend inline fun AppDatabase.updateActiveFunctionRows(
+    crossinline isCurrent: () -> Boolean,
+    crossinline write: suspend () -> Unit
+) {
+    try {
+        withTransaction {
+            if (!isCurrent()) return@withTransaction
+            write()
+            if (!isCurrent()) throw InactiveListSession()
+        }
+    } catch (_: InactiveListSession) {
+        // The check must throw inside the transaction to roll back an in-flight DAO write.
+    }
 }
 
 private suspend inline fun <T> listIo(crossinline block: suspend () -> T): Result<T> = withContext(Dispatchers.IO) {
@@ -262,6 +282,7 @@ class BinInfoRepository @Inject constructor(
         val exportSyncMutex = Mutex()
         val functionSyncMutex = Mutex()
         var roomSectionOwner: WeakReference<R2PipeSession>? = null
+        var roomFunctionOwner: WeakReference<R2PipeSession>? = null
     }
 
     suspend fun getOverview(): Result<BinInfo> {
@@ -515,18 +536,23 @@ class BinInfoRepository @Inject constructor(
         forceRefresh: Boolean = false
     ): Result<Unit> = functionSyncMutex.withLock {
         val activeSession = session ?: return@withLock Result.failure(IllegalStateException("No active session"))
+        val generation = R2PipeManager.sessionId
+        if (!activeSession.isActiveListSession(generation)) return@withLock Result.failure(InactiveListSession())
+        val refresh = activeSession.progressiveAnalysis.consumeFullRefresh() || forceRefresh
         val index = activeSession.analysisIndex
         if (index != null && index.directPages && index.access { true } == true &&
-            (!forceRefresh || index.reliable || activeSession.replay?.active == true)) {
-            if (forceRefresh) index.invalidatePages()
+            (!refresh || index.reliable || activeSession.replay?.active == true)) {
+            if (refresh) index.invalidatePages()
             return@withLock Result.success(Unit)
         }
         // A manual analysis or arbitrary console edit can create functions outside the journal.
         index?.directPages = false
         R2PipeManager.executeStream(activeSession, "aflj", markDirty = false) { inputStream ->
             database.withTransaction {
-                check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during functions sync" }
-                if (activeSession.replay?.active != true) {
+                activeSession.requireActiveListSession(generation)
+                if (roomFunctionOwner?.get() !== activeSession.pipe) {
+                    functionDao.clearAll()
+                } else if (activeSession.replay?.active != true) {
                     if (preserveCandidates) functionDao.clearAnalyzed() else functionDao.clearAll()
                 }
                 JsonReader(InputStreamReader(inputStream, "UTF-8")).use { reader ->
@@ -549,7 +575,7 @@ class BinInfoRepository @Inject constructor(
                         reader.endObject()
                         buffer.add(FunctionEntity(addr, name, size, nbbs, signature))
                         if (buffer.size >= 10000) {
-                            check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during functions sync" }
+                            activeSession.requireActiveListSession(generation)
                             functionDao.insertAll(buffer)
                             buffer.clear()
                         }
@@ -557,25 +583,27 @@ class BinInfoRepository @Inject constructor(
                     reader.endArray()
                     check(reader.peek() == JsonToken.END_DOCUMENT)
                     if (buffer.isNotEmpty()) {
-                        check(R2PipeManager.activeSessionPipe === activeSession.pipe) { "Session changed during functions sync" }
+                        activeSession.requireActiveListSession(generation)
                         functionDao.insertAll(buffer)
                     }
                 }
+                activeSession.requireActiveListSession(generation)
             }
+            roomFunctionOwner = WeakReference(activeSession.pipe)
         }
     }
 
     internal suspend fun insertFunctions(session: R2PipeManager.R2Session, rows: List<FunctionEntity>, candidates: Boolean) {
-        if (rows.isEmpty()) return
+        val generation = R2PipeManager.sessionId
+        if (rows.isEmpty() || !session.isActiveListSession(generation)) return
         session.analysisIndex?.takeIf { it.directPages }?.let {
             it.invalidatePages()
             return
         }
         functionSyncMutex.withLock {
-            database.withTransaction {
-                if (R2PipeManager.activeSessionPipe !== session.pipe) return@withTransaction
+            if (roomFunctionOwner?.get() !== session.pipe) return@withLock
+            database.updateActiveFunctionRows({ session.isActiveListSession(generation) }) {
                 if (candidates) functionDao.insertCandidates(rows) else functionDao.insertAll(rows)
-                check(R2PipeManager.activeSessionPipe === session.pipe)
             }
         }
     }

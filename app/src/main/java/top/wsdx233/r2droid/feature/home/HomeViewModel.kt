@@ -182,6 +182,13 @@ class HomeViewModel : ViewModel() {
                     }
                     is RestorePrecheckResult.Ready -> {
                         val prepared = result.project
+                        if (R2PipeManager.resumeProject(prepared.id, prepared.binaryPath)) {
+                            R2PipeManager.pendingFilePath = null
+                            R2PipeManager.pendingProjectRestore = null
+                            R2PipeManager.pendingAutoSaveProject = null
+                            _uiEvent.send(HomeUiEvent.NavigateToProject)
+                            return@launch
+                        }
                         R2PipeManager.pendingFilePath = prepared.binaryPath
                         R2PipeManager.pendingProjectRestore = R2PipeManager.PendingProjectRestore(
                             projectId = prepared.id,

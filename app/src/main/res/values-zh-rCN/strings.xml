@@ -38,6 +38,7 @@
     <string name="project_exit_save">保存</string>
     <string name="project_exit_minimize">最小化</string>
     <string name="project_exit_discard">丢弃</string>
+    <string name="project_discard_failed">丢弃更改失败，项目仍保持打开。</string>
     <string name="project_exit_update_title">退出且不更新？</string>
     <string name="project_exit_update_message">自上次保存后有新的操作。退出前是否更新项目？</string>
     <string name="project_exit_update">更新</string>

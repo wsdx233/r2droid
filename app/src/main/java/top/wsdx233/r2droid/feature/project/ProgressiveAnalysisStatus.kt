@@ -40,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,16 +61,32 @@ import top.wsdx233.r2droid.util.AnalysisProgress
 import top.wsdx233.r2droid.util.ProgressiveAnalysis
 
 @Composable
-internal fun ProgressiveAnalysisStatus(analysis: ProgressiveAnalysis, state: State<AnalysisProgress>) {
+internal fun ProgressiveAnalysisStatus(
+    analysis: ProgressiveAnalysis,
+    state: State<AnalysisProgress>,
+    onRetryPreparation: (() -> Unit)? = null
+) {
+    val fullStatus by analysis.status.collectAsState()
+    if (fullStatus == ProgressiveAnalysis.Status.Running) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).widthIn(max = 440.dp).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(stringResource(R.string.progressive_running), style = MaterialTheme.typography.labelMedium)
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
+        return
+    }
     val progress by state
     var showDetails by remember(analysis) { mutableStateOf(false) }
     val enabled = analysis.enabled
     val restoring = progress.phase == AnalysisPhase.Restoring ||
         (progress.toRestore > 0 && progress.restored < progress.toRestore)
     if (!enabled && !restoring && !showDetails) return
+    val retryPreparation = onRetryPreparation.takeIf { enabled && fullStatus != ProgressiveAnalysis.Status.Complete }
 
     val phase = when {
-        progress.phase == AnalysisPhase.Failed -> AnalysisPhase.Failed
+        retryPreparation != null || progress.phase == AnalysisPhase.Failed -> AnalysisPhase.Failed
         restoring && (!enabled || progress.phase == AnalysisPhase.Waiting ||
             progress.phase == AnalysisPhase.Complete) -> AnalysisPhase.Restoring
         !enabled && !restoring -> AnalysisPhase.Complete
@@ -171,6 +188,14 @@ internal fun ProgressiveAnalysisStatus(analysis: ProgressiveAnalysis, state: Sta
             phaseLabel = phaseLabel,
             scanFraction = scanFraction,
             restoreFraction = restoreFraction,
+            onRetry = {
+                if (retryPreparation != null) {
+                    showDetails = false
+                    retryPreparation()
+                } else {
+                    analysis.retry()
+                }
+            },
             onDismiss = { showDetails = false }
         )
     }
@@ -186,6 +211,7 @@ private fun ProgressiveAnalysisDetails(
     @StringRes phaseLabel: Int,
     scanFraction: Double?,
     restoreFraction: Double?,
+    onRetry: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val failed = phase == AnalysisPhase.Failed
@@ -284,7 +310,7 @@ private fun ProgressiveAnalysisDetails(
                 }
                 FilledTonalButton(
                     onClick = {
-                        if (failed) analysis.retry() else analysis.setPaused(!progress.paused)
+                        if (failed) onRetry() else analysis.setPaused(!progress.paused)
                     },
                     modifier = Modifier.align(Alignment.End)
                 ) {

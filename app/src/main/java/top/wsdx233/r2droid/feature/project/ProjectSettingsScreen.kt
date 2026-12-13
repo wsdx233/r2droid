@@ -131,8 +131,8 @@ internal fun ProjectSettingsScreen(
             projects = savedProjects,
             projectsLoading = loadingSavedProjects,
             onDismiss = { showLoadStaticProjectDialog = false },
-            onLoad = { projectFilePath, moduleBaseHex ->
-                r2fridaViewModel.loadRebasedStaticProject(projectFilePath, moduleBaseHex)
+            onLoad = { projectId, moduleBaseHex ->
+                r2fridaViewModel.loadRebasedStaticProject(projectId, moduleBaseHex)
             }
         )
     }
@@ -812,11 +812,11 @@ private fun LoadStaticProjectDialog(
     projects: List<SavedProject>,
     projectsLoading: Boolean,
     onDismiss: () -> Unit,
-    onLoad: (projectFilePath: String, moduleBaseHex: String) -> Unit
+    onLoad: (projectId: String, moduleBaseHex: String) -> Unit
 ) {
     var selectedMappingBase by remember { mutableStateOf<String?>(null) }
     var selectedMappingLabel by remember { mutableStateOf("") }
-    var selectedProjectPath by remember { mutableStateOf<String?>(null) }
+    var selectedProjectId by remember { mutableStateOf<String?>(null) }
     var selectedProjectLabel by remember { mutableStateOf("") }
     var showMappingPickerDialog by remember { mutableStateOf(false) }
     var showProjectPickerDialog by remember { mutableStateOf(false) }
@@ -936,7 +936,7 @@ private fun LoadStaticProjectDialog(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
-                                            selectedProjectPath = project.scriptPath
+                                            selectedProjectId = project.id
                                             selectedProjectLabel = label
                                             showProjectPickerDialog = false
                                         }
@@ -1011,15 +1011,15 @@ private fun LoadStaticProjectDialog(
         confirmButton = {
                 TextButton(
                     onClick = {
-                        val filePath = selectedProjectPath
+                        val projectId = selectedProjectId
                         val base = selectedMappingBase
-                        if (!filePath.isNullOrBlank() && !base.isNullOrBlank()) {
+                        if (!projectId.isNullOrBlank() && !base.isNullOrBlank()) {
                             projectSearchQuery = ""
                             mappingSearchQuery = ""
-                            onLoad(filePath, base)
+                            onLoad(projectId, base)
                         }
                     },
-                enabled = !loading && !selectedProjectPath.isNullOrBlank() && !selectedMappingBase.isNullOrBlank()
+                enabled = !loading && !selectedProjectId.isNullOrBlank() && !selectedMappingBase.isNullOrBlank()
             ) {
                 if (loading) {
                     CircularProgressIndicator(

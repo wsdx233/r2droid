@@ -198,6 +198,34 @@ class SavedProjectScriptTest {
     }.toString()
 
     @Test
+    fun `static import omits process registers but preserves adjacent analysis and the original project`() {
+        val project = replay("""
+            # r2 rdb project file
+            # functions
+            'af+ 0x40 entry0 f n
+            # registers
+            fs+registers
+            f tmp 8 0x0
+            fs-
+            aer tmp = 0x00000000
+            aer pc = 0x00000040
+            # flags
+            'f saved_flag 1 0x41
+            # meta
+            CCu base64:c2F2ZWQ= @ 0x40
+        """.trimIndent())
+        assertTrue(project.contains("aer tmp"))
+        val exported = StringWriter()
+        writeProjectReplay(project.reader().buffered(), exported, staticOnly = true)
+        val text = exported.toString()
+        assertFalse(text.contains("registers"))
+        assertFalse(text.contains("aer "))
+        assertTrue(text.contains("'af+ 0x40 entry0 f n"))
+        assertTrue(text.contains("'f saved_flag 1 0x41"))
+        assertTrue(text.contains("CCu base64:c2F2ZWQ= @ 0x40"))
+    }
+
+    @Test
     fun `cached project serializes analysis but not cache commands or old descriptors`() {
         val script = """
             # r2 rdb project file

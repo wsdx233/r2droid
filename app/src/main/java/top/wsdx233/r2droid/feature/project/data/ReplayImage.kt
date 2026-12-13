@@ -12,6 +12,7 @@ internal class ReplayImage {
     private val strings = ByteArrayOutputStream().apply { write(0) }
     private val flags = ByteArrayOutputStream()
     private val comments = ByteArrayOutputStream()
+    private var jumps: ByteArrayOutputStream? = null
     private val functions = ByteArrayOutputStream()
     private val attributes = ByteArrayOutputStream()
     private var flagCount = 0
@@ -53,6 +54,13 @@ internal class ReplayImage {
         if (bytes.isEmpty() || bytes.contains(0)) return false
         comments.int(strings.size()); strings.write(bytes); strings.write(0)
         comments.address(addr); comments.long(1)
+        return true
+    }
+
+    fun addJump(from: Long, to: Long): Boolean {
+        if (from == -1L || to == -1L || from == to) return false
+        val records = jumps ?: ByteArrayOutputStream().also { jumps = it }
+        records.address(from); records.address(to); records.int('j'.code) // R_ANAL_REF_TYPE_JUMP
         return true
     }
 
@@ -101,8 +109,8 @@ internal class ReplayImage {
         return true
     }
 
-    val size get() = strings.size() + flags.size() + comments.size() + functions.size() + attributes.size()
-    val empty get() = flagCount == 0 && comments.size() == 0 && functionCount == 0
+    val size get() = strings.size() + flags.size() + comments.size() + (jumps?.size() ?: 0) + functions.size() + attributes.size()
+    val empty get() = flagCount == 0 && comments.size() == 0 && jumps == null && functionCount == 0
 
     fun write(file: File) {
         DataOutputStream(file.outputStream().buffered()).use { out ->
@@ -114,6 +122,9 @@ internal class ReplayImage {
             }
             if (comments.size() > 0) {
                 entry(3, comments.size()); comments.writeTo(out)
+            }
+            jumps?.let { records ->
+                entry(11, records.size() + 4); le(records.size() / 28); records.writeTo(out)
             }
             if (functionCount > 0) {
                 entry(12, 12 + attributes.size() + functions.size())

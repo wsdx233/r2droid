@@ -2,11 +2,14 @@ package top.wsdx233.r2droid.feature.project
 
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.lazy.LazyListState
 
 import androidx.compose.ui.Alignment
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -123,8 +126,11 @@ fun ProjectListView(
         2 -> {
             val syncing by viewModel.sectionsSyncing.collectAsState()
             val query by viewModel.sectionsSearchQuery.collectAsState()
-            if (state.sections == null || syncing) Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-            else PagingSectionList(viewModel.sectionsPagingData, listItemActions,
+            if (state.sectionsSyncFailed) {
+                ListSyncError { viewModel.onEvent(ProjectEvent.LoadSections(forceRefresh = true)) }
+            } else if (state.sections == null || syncing) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            } else PagingSectionList(viewModel.sectionsPagingData, listItemActions,
                 onRefresh = { viewModel.onEvent(ProjectEvent.LoadSections(forceRefresh = true)) },
                 searchQuery = query,
                 onSearchQueryChange = { viewModel.updateSectionsSearchQuery(it) },
@@ -192,8 +198,11 @@ fun ProjectListView(
         8 -> {
             val syncing by viewModel.functionsSyncing.collectAsState()
             val query by viewModel.functionsSearchQuery.collectAsState()
-            if (state.functions == null || syncing) Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-            else PagingFunctionList(viewModel.functionsPagingData, functionListActions,
+            if (state.functionsSyncFailed) {
+                ListSyncError { viewModel.onEvent(ProjectEvent.LoadFunctions(forceRefresh = true)) }
+            } else if (state.functions == null || syncing) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            } else PagingFunctionList(viewModel.functionsPagingData, functionListActions,
                 onRefresh = { viewModel.onEvent(ProjectEvent.LoadFunctions(forceRefresh = true)) },
                 searchQuery = query,
                 onSearchQueryChange = { viewModel.updateFunctionsSearchQuery(it) },
@@ -215,5 +224,17 @@ fun ProjectListView(
             onJumpToHex = { addr -> onNavigateToDetail(addr, 0) },
             onJumpToDisasm = { addr -> onNavigateToDetail(addr, 1) }
         )
+    }
+}
+
+@Composable
+private fun ListSyncError(onRetry: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(stringResource(R.string.common_error), color = MaterialTheme.colorScheme.error)
+        FilledTonalButton(onClick = onRetry) { Text(stringResource(R.string.common_retry)) }
     }
 }

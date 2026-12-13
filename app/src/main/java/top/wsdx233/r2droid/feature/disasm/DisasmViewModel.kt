@@ -246,6 +246,7 @@ class DisasmViewModel @Inject constructor(
     // Xrefs State
     private val _xrefsState = MutableStateFlow(XrefsState())
     private var xrefsJob: Job? = null
+    private var xrefsRequest: Pair<R2PipeSession, R2PipeManager.ActiveTarget>? = null
     val xrefsState: StateFlow<XrefsState> = _xrefsState.asStateFlow()
 
     // Function Info State
@@ -387,8 +388,7 @@ class DisasmViewModel @Inject constructor(
         val pipe = active?.pipe
         if (pipe === observedDebugPipe) return
         observedDebugPipe = pipe
-        xrefsJob?.cancel()
-        _xrefsState.value = XrefsState()
+        if (xrefsRequest?.first !== pipe) dismissXrefs()
         _functionInfoState.value = FunctionInfoState()
         _functionVariablesState.value = FunctionVariablesState()
         _functionXrefsState.value = FunctionXrefsState()
@@ -1372,31 +1372,40 @@ class DisasmViewModel @Inject constructor(
     fun fetchXrefs(addr: Long) {
         val session = R2PipeManager.activeSession() ?: return
         val target = R2PipeManager.captureActiveTarget(session.pipe) ?: return
+        val request = session.pipe to target
+        xrefsRequest = request
         xrefsJob?.cancel()
         _xrefsState.value = XrefsState(visible = true, isLoading = true, targetAddress = addr)
         xrefsJob = viewModelScope.launch {
-            val loading = _xrefsState.value
-            session.progressiveAnalysis.prioritize(addr)
-            val known = disasmRepository.getXrefs(target, addr).getOrDefault(XrefsData())
-            currentCoroutineContext().ensureActive()
-            if (!target.isCurrent()) return@launch
-            val complete = target.hasScannedXrefs(addr)
-            val scanning = !complete && target.canScanXrefs
-            val current = loading.copy(data = known, isLoading = false, isScanning = scanning, scanComplete = complete)
-            _xrefsState.value = current
-            if (!scanning) return@launch
-
-            val scanned = target.scanXrefs(addr)
-            val refreshed = if (scanned) disasmRepository.getXrefs(target, addr, known).getOrNull() else null
-            currentCoroutineContext().ensureActive()
-            if (target.isCurrent()) {
-                _xrefsState.value = current.copy(data = refreshed ?: known, isScanning = false, scanComplete = refreshed != null)
+            try {
+                session.progressiveAnalysis.prioritize(addr)
+                val known = disasmRepository.getXrefs(target, addr).getOrNull() ?: return@launch
+                currentCoroutineContext().ensureActive()
+                if (xrefsRequest !== request || !target.isCurrent()) return@launch
+                val cached = target.cachedXrefs(addr)
+                val scanning = cached == null && target.canScanXrefs(addr)
+                _xrefsState.value = _xrefsState.value.copy(data = known, isLoading = false, isScanning = scanning)
+                val hits = cached ?: if (scanning) target.scanXrefs(addr) else null
+                if (hits == null || xrefsRequest !== request || !target.isCurrent()) return@launch
+                val merged = disasmRepository.mergeIncomingXrefs(target, known, hits).getOrNull() ?: return@launch
+                currentCoroutineContext().ensureActive()
+                if (xrefsRequest === request && target.isCurrent()) {
+                    _xrefsState.value = _xrefsState.value.copy(data = merged, isScanning = false, scanComplete = true)
+                }
+            } finally {
+                // Losing the pipe does not exempt this request from clearing its own progress.
+                // A newer request can even be for the same address, so compare ownership instead.
+                if (xrefsRequest === request) {
+                    _xrefsState.update { it.copy(isLoading = false, isScanning = false) }
+                }
             }
         }
     }
     
     fun dismissXrefs() {
+        xrefsRequest = null
         xrefsJob?.cancel()
+        xrefsJob = null
         _xrefsState.value = XrefsState()
     }
 

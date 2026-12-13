@@ -111,6 +111,10 @@ internal class EditRecorder(private val index: AnalysisIndex?, private val onPer
                         insert.bindString(5, edit.extra)
                         insert.executeInsert()
                         if (name != null || size != null || edit.kind == ProjectEdit.Kind.FUNCTION_DELETE) {
+                            // Keep only the first before-image since Save, including a missing row.
+                            execSQL("""INSERT OR IGNORE INTO edit_override_undo(address,name,size,deleted)
+                                SELECT a.addr,e.name,e.size,e.deleted FROM (SELECT ? AS addr) a
+                                LEFT JOIN edit_function_overrides e ON e.address=a.addr""", arrayOf(edit.address))
                             execSQL("INSERT OR IGNORE INTO edit_function_overrides(address) VALUES(?)", arrayOf(edit.address))
                             execSQL(
                                 "UPDATE edit_function_overrides SET name=coalesce(?,name), size=coalesce(?,size), deleted=? WHERE address=?",
@@ -135,7 +139,7 @@ internal class EditRecorder(private val index: AnalysisIndex?, private val onPer
 internal object EditJournal {
     data class FunctionOverride(val name: String?, val size: Long?, val deleted: Boolean)
 
-    fun createSchema(db: SQLiteDatabase) {
+    fun createSchema(db: SQLiteDatabase, hasCheckpoint: Boolean) {
         db.execSQL("""CREATE TABLE IF NOT EXISTS edit_journal(
             sequence INTEGER PRIMARY KEY, function_addr INTEGER, address INTEGER NOT NULL,
             kind TEXT NOT NULL, value TEXT NOT NULL, extra TEXT NOT NULL
@@ -144,6 +148,25 @@ internal object EditJournal {
         db.execSQL("""CREATE TABLE IF NOT EXISTS edit_function_overrides(
             address INTEGER PRIMARY KEY, name TEXT, size INTEGER, deleted INTEGER NOT NULL DEFAULT 0
         )""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS edit_override_undo(
+            address INTEGER PRIMARY KEY, name TEXT, size INTEGER, deleted INTEGER
+        )""")
+        // Older databases have no save boundary. Preserve their existing checkpoint.
+        val initial = if (hasCheckpoint) "(SELECT coalesce(max(sequence),0) FROM edit_journal)" else "0"
+        db.execSQL("INSERT OR IGNORE INTO metadata(k,v) VALUES('savedEdits',$initial)")
+    }
+
+    fun markSaved(db: SQLiteDatabase) {
+        db.execSQL("UPDATE metadata SET v=(SELECT coalesce(max(sequence),0) FROM edit_journal) WHERE k='savedEdits'")
+        db.execSQL("DELETE FROM edit_override_undo")
+    }
+
+    fun discard(db: SQLiteDatabase) {
+        db.execSQL("DELETE FROM edit_journal WHERE sequence>(SELECT v FROM metadata WHERE k='savedEdits')")
+        db.execSQL("DELETE FROM edit_function_overrides WHERE address IN (SELECT address FROM edit_override_undo)")
+        db.execSQL("""INSERT INTO edit_function_overrides(address,name,size,deleted)
+            SELECT address,name,size,deleted FROM edit_override_undo WHERE deleted IS NOT NULL""")
+        db.execSQL("DELETE FROM edit_override_undo")
     }
 
     fun functionOverrides(index: AnalysisIndex): Map<Long, FunctionOverride> = index.access { db ->
@@ -182,7 +205,7 @@ internal object EditJournal {
         // The pipe lock is held by the caller. Never invoke the pipe while inside index.access.
         val edits = index.access { db ->
             val where = if (entry == null) "function_addr IS NULL" else "function_addr=?"
-            db.rawQuery("SELECT address,kind,value,extra FROM edit_journal WHERE $where ORDER BY sequence",
+            db.rawQuery("SELECT address,kind,value,extra FROM edit_journal WHERE $where${index.editFilter} ORDER BY sequence",
                 entry?.let { arrayOf(it.toString()) }).use { rows ->
                 buildList<ProjectEdit> {
                     while (rows.moveToNext()) {
@@ -193,7 +216,7 @@ internal object EditJournal {
                     }
                 }
             }
-        }.orEmpty()
+        } ?: error("Cannot read project edits")
         var verifiedEntry = false
         for (edit in edits) {
             try {
@@ -216,6 +239,7 @@ internal object EditJournal {
                 if (edit.kind == ProjectEdit.Kind.FUNCTION_DELETE || edit.kind == ProjectEdit.Kind.FUNCTION_RECREATE) verifiedEntry = false
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                if (index.savedOnly) throw e
                 Log.w("EditJournal", "Unable to restore ${edit.kind} at ${R2Sanitizer.formatHexAddress(edit.address)}", e)
             }
         }

@@ -6,13 +6,16 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.launch
 import top.wsdx233.r2droid.core.data.prefs.SettingsManager
+import top.wsdx233.r2droid.feature.project.data.SavedProjectRepository
 import top.wsdx233.r2droid.feature.r2frida.data.*
 import top.wsdx233.r2droid.util.LogManager
 import top.wsdx233.r2droid.util.LogType
@@ -30,11 +33,16 @@ sealed class StaticProjectLoadState {
 
 @HiltViewModel
 class R2FridaViewModel @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val projects: SavedProjectRepository
 ) : ViewModel() {
     companion object {
         private const val TAG = "R2FridaViewModel"
         private const val DEFAULT_SEARCH_TIMEOUT_SECONDS = 10
+        private val atRegex = Regex("(@\\s*)(0x[0-9a-fA-F]+)\\b")
+        private val seekRegex = Regex("^(\\s*'?(?:s|af\\+|af|afC|afB|afb\\+|axC|axc|axd|axF|ax)\\s+)(0x[0-9a-fA-F]+)\\b")
+        private val twoAddrRegex = Regex("^(\\s*'?(?:afb\\+|axC|axc|axd|axF|ax)\\s+0x[0-9a-fA-F]+\\s+)(0x[0-9a-fA-F]+)\\b")
+        private val flagRegex = Regex("^(\\s*'?f\\+?\\s+\\S+\\s+\\S+\\s+)(0x[0-9a-fA-F]+)\\b")
     }
 
     private val repo = R2FridaRepository()
@@ -844,30 +852,24 @@ class R2FridaViewModel @Inject constructor(
         _staticProjectLoadState.value = StaticProjectLoadState.Idle
     }
 
-    fun loadRebasedStaticProject(projectScriptPath: String, moduleBaseHex: String) {
-        if (!hasR2FridaSession()) return
+    fun loadRebasedStaticProject(projectId: String, moduleBaseHex: String) {
+        val target = R2PipeManager.captureActiveTarget()?.takeIf { it.isFridaSession } ?: return
         viewModelScope.launch(Dispatchers.IO) {
             _staticProjectLoadState.value = StaticProjectLoadState.Loading
             runCatching {
                 LogManager.log(LogType.INFO, "Loading static project script…")
-                Log.i(TAG, "loadRebasedStaticProject start: script=$projectScriptPath base=$moduleBaseHex")
+                Log.i(TAG, "loadRebasedStaticProject start: project=$projectId base=$moduleBaseHex")
                 val moduleBase = parseHexToULong(moduleBaseHex)
                     ?: error("Invalid module base address: $moduleBaseHex")
-                val sourceFile = File(projectScriptPath)
-                if (!sourceFile.exists() || !sourceFile.isFile) {
-                    error("Project script file not found")
-                }
-                if (!R2PipeManager.isConnected) {
-                    error("R2 session is not connected")
-                }
 
                 var replacedCount = 0
 
-                val tempFile = File(context.cacheDir, "frida_rebased_project_${System.currentTimeMillis()}.r2")
+                val tempFile = File.createTempFile("frida_rebased_project_", ".r2", context.cacheDir)
                 try {
-                    sourceFile.bufferedReader().use { reader ->
+                    projects.withSavedScript(projectId) { source ->
                         tempFile.bufferedWriter().use { writer ->
-                            reader.forEachLine { line ->
+                            source.forEachLine { line ->
+                                ensureActive()
                                 val (transformedLine, count) = rebaseStaticProjectLine(line, moduleBase)
                                 replacedCount += count
                                 writer.appendLine(transformedLine)
@@ -892,7 +894,7 @@ class R2FridaViewModel @Inject constructor(
                     LogManager.log(LogType.COMMAND, loadCmd)
 
                     withTimeout(90_000) {
-                        R2PipeManager.execute(loadCmd).getOrThrow()
+                        target.execute(loadCmd).getOrThrow()
                     }
                     LogManager.log(LogType.INFO, "Static project loaded into current Frida session")
                     Log.i(TAG, "loadRebasedStaticProject execute success")
@@ -904,6 +906,10 @@ class R2FridaViewModel @Inject constructor(
             }.onSuccess { count ->
                 _staticProjectLoadState.value = StaticProjectLoadState.Success(count)
             }.onFailure { e ->
+                if (e is CancellationException) {
+                    _staticProjectLoadState.value = StaticProjectLoadState.Idle
+                    throw e
+                }
                 LogManager.log(LogType.ERROR, "Static project load failed: ${e.message ?: "unknown error"}")
                 Log.e(TAG, "loadRebasedStaticProject failed", e)
                 _staticProjectLoadState.value = StaticProjectLoadState.Error(
@@ -929,19 +935,15 @@ class R2FridaViewModel @Inject constructor(
         }
 
         // 1. Rebase trailing `@ 0x...` seek modifiers on any command.
-        val atRegex = Regex("(@\\s*)(0x[0-9a-fA-F]+)\\b")
         var result = atRegex.replace(line) { m -> m.groupValues[1] + rebaseHex(m.groupValues[2]) }
 
         // 2. Rebase known leading-address commands where the address is a positional argument.
-        val seekRegex = Regex("^(\\s*(?:s|af\\+|af|afC|afB|afb\\+|axC|axc|axd|axF|ax)\\s+)(0x[0-9a-fA-F]+)\\b")
         result = seekRegex.replace(result) { m -> m.groupValues[1] + rebaseHex(m.groupValues[2]) }
 
         // 3. Rebase second address in `afb+ <fcnAddr> <bbAddr>` or `ax* <from> <to>`.
-        val twoAddrRegex = Regex("^(\\s*(?:afb\\+|axC|axc|axd|axF|ax)\\s+0x[0-9a-fA-F]+\\s+)(0x[0-9a-fA-F]+)\\b")
         result = twoAddrRegex.replace(result) { m -> m.groupValues[1] + rebaseHex(m.groupValues[2]) }
 
         // 4. Rebase flag address in `f <name> <size> 0x<addr>` or `f+ <name> <size> 0x<addr>`.
-        val flagRegex = Regex("^(\\s*f\\+?\\s+\\S+\\s+\\S+\\s+)(0x[0-9a-fA-F]+)\\b")
         result = flagRegex.replace(result) { m -> m.groupValues[1] + rebaseHex(m.groupValues[2]) }
 
         return result to count

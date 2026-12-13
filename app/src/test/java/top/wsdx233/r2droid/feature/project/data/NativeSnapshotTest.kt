@@ -62,6 +62,18 @@ class NativeSnapshotTest {
     }
 
     @Test
+    fun `saved references replace rather than merge with ELF startup relocations`() {
+        val snapshot = temp.newFile("snapshot.rprj")
+        val saved = Ref(-1, 0x2000, -1, 0x5000, CALL)
+        snapshot.writeBytes(compact(firstRef, saved))
+        val startupOnly = Ref(-1, 0x1200, -1, 0x1230, DATA_READ)
+        val database = mutableSetOf(firstRef, startupOnly)
+
+        assertTrue(NativeSnapshot.load(snapshot, loading(database, firstRef, saved)))
+        assertTrue(database == setOf(firstRef, saved))
+    }
+
+    @Test
     fun `missing project plugin leaves the replay path available`() {
         val snapshot = File(temp.root, "snapshot.rprj")
         val noPlugin: (String) -> String = { command ->
@@ -78,31 +90,31 @@ class NativeSnapshotTest {
     }
 
     @Test
-    fun `partial native merge leaves no residue for script replay and keeps existing refs untouched`() {
+    fun `failed native load clears partial references so the saved script can be replayed`() {
         val snapshot = temp.newFile("snapshot.rprj")
         snapshot.writeBytes(compact(firstRef, Ref(-1, 0x2000, -1, 0x5000, CALL)))
-        val existing = Ref(-1, 0x1200, -1, 0x1230, CALL)
-        val database = mutableSetOf<Ref>()
-        val partialMerge: (String) -> String = { command ->
-            when {
-                command == "prj?" -> PLUGIN_HELP
-                command == "axlc" -> database.size.toString()
-                command.startsWith("prj load ") -> {
-                    database += firstRef
-                    database.size.toString()
-                }
-                command == "ax-*" -> {
+        val startupOnly = Ref(-1, 0x1200, -1, 0x1230, DATA_READ)
+        val database = mutableSetOf(startupOnly)
+
+        assertFalse(NativeSnapshot.load(snapshot, loading(database, firstRef)))
+        assertTrue(database.isEmpty())
+    }
+
+    private fun loading(database: MutableSet<Ref>, vararg refs: Ref): (String) -> String = { command ->
+        if (command == "prj?") PLUGIN_HELP else command.split(';').fold("") { output, step ->
+            output + when {
+                step == "ax-*" -> {
                     database.clear()
                     ""
                 }
-                else -> error("Unexpected command: $command")
+                step == "axlc" -> database.size.toString()
+                step.startsWith("prj load ") -> {
+                    database.addAll(refs)
+                    database.size.toString()
+                }
+                else -> error("Unexpected command: $step")
             }
         }
-        assertFalse(NativeSnapshot.load(snapshot, partialMerge))
-        assertTrue(database.isEmpty())
-        database += existing
-        assertFalse(NativeSnapshot.load(snapshot, partialMerge))
-        assertTrue(database == setOf(existing))
     }
 
     private fun saving(raw: ByteArray, count: Int): (String) -> String = { command ->
